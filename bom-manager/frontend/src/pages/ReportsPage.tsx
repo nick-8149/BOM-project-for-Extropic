@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
-import { apiRequest } from '../api/client';
+import { API_BASE, apiRequest, notifyUnauthorized } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { Download, FileSpreadsheet, Info } from 'lucide-react';
 
 interface BOM {
@@ -12,6 +13,7 @@ interface BOM {
 
 export default function ReportsPage() {
   const { token } = useAuth();
+  const { showToast } = useToast();
   const [boms, setBoms] = useState<BOM[]>([]);
   const [selectedBomId, setSelectedBomId] = useState('');
   const [reportType, setReportType] = useState('availability');
@@ -31,12 +33,15 @@ export default function ReportsPage() {
     setDownloading(true);
     try {
       const response = await fetch(
-        `http://127.0.0.1:8000/api/v1/reports/bom/${selectedBomId}/${reportType}`,
+        `${API_BASE}/api/v1/reports/bom/${encodeURIComponent(selectedBomId)}/${reportType}`,
         {
           headers: { Authorization: `Bearer ${token}` }
         }
       );
-      if (!response.ok) throw new Error('Download failed');
+      if (!response.ok) {
+        if (response.status === 401 && token) notifyUnauthorized();
+        throw new Error('Download failed');
+      }
       const blob = await response.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -45,8 +50,10 @@ export default function ReportsPage() {
       document.body.appendChild(a);
       a.click();
       a.remove();
-    } catch (err) {
-      alert('Failed to generate spreadsheet report.');
+      window.URL.revokeObjectURL(url);
+      showToast('Spreadsheet report downloaded.', 'success');
+    } catch {
+      showToast('Failed to generate spreadsheet report.', 'error');
     } finally {
       setDownloading(false);
     }

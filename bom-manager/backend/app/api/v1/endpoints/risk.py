@@ -4,10 +4,13 @@ from sqlalchemy.future import select
 from typing import List
 
 from app.database import get_db
+from app.models.lifecycle import PartIdentityLifecycle
 from app.models.models import RiskAssessment, ReplacementCandidate, BOMItem
 from app.schemas.risk import RiskAssessmentOut, ReplacementCandidateOut
+from app.services.lifecycle.trust_policy import ensure_utc_datetime, normalize_provider_name
 from app.services.replacement_engine import find_replacement_candidates
-from app.api.v1.deps import get_current_user
+from app.services.risk_engine import _load_part_and_pil, evaluate_risk_components
+from app.api.v1.deps import get_authorized_bom_item, get_current_user
 
 router = APIRouter()
 
@@ -18,6 +21,7 @@ async def get_item_risk(
     current_user = Depends(get_current_user)
 ):
     """Retrieve risk breakdown score for a particular BOM line item (R-13)."""
+    item = await get_authorized_bom_item(item_id, current_user, db)
     result = await db.execute(
         select(RiskAssessment).where(RiskAssessment.bom_item_id == item_id)
     )
@@ -27,7 +31,35 @@ async def get_item_risk(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Risk assessment report not found for this item."
         )
-    return assessment
+    out = RiskAssessmentOut.model_validate(assessment)
+    pil_record, part, id_resolved, id_status = await _load_part_and_pil(item, db)
+    breakdown = evaluate_risk_components(
+        item,
+        part,
+        pil_record,
+        identity_resolved=id_resolved,
+        identity_status=id_status,
+    )
+    out.catalog_confidence = breakdown.catalog_confidence
+    out.identity_status = breakdown.identity_status
+    out.compliance_evidence_status = breakdown.compliance_evidence_status
+    out.risk_contributions = breakdown.risk_contributions
+    if item.original_part_number:
+        pil = pil_record
+        if pil and pil.lookup_status == "SUCCESS" and pil.verification_status == "VERIFIED":
+            prov = normalize_provider_name(pil.provider)
+            out.evidence_provider = prov
+            out.evidence_retrieved_at = ensure_utc_datetime(pil.retrieved_at)
+            if prov == "nexar":
+                out.risk_basis = "HISTORICAL_NEXAR_BASELINE"
+                out.is_historical_evidence = True
+            else:
+                out.risk_basis = "CURRENT_VERIFIED"
+                out.is_historical_evidence = False
+        else:
+            out.risk_basis = "UNVERIFIED_UNCERTAINTY"
+            out.is_historical_evidence = False
+    return out
 
 @router.get("/replacements/{part_id}", response_model=List[ReplacementCandidateOut])
 async def list_replacements(

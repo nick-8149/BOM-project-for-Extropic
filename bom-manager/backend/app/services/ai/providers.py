@@ -11,6 +11,12 @@ from abc import ABC, abstractmethod
 from typing import Optional
 
 from app.config import settings
+from app.services.lifecycle.outbound_guard import (
+    OutboundNetworkBlockedError,
+    guard_gemini_outbound,
+    is_external_blocking_enabled,
+    record_outbound_transmitted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +50,10 @@ class GeminiProvider(AIProvider):
     """Google Gemini AI provider using google-generativeai SDK."""
 
     def __init__(self):
+        if is_external_blocking_enabled():
+            raise AIProviderError(
+                "Gemini provider disabled: fail-closed BLOCK_EXTERNAL_APIS guard is active."
+            )
         if not settings.AI_API_KEY:
             raise AIProviderError(
                 "AI_API_KEY is not configured. Set it in your .env file."
@@ -63,6 +73,7 @@ class GeminiProvider(AIProvider):
     async def generate_structured(self, prompt: str) -> dict:
         """Call Gemini and parse the JSON response."""
         try:
+            guard_gemini_outbound("generate_structured")
             response = await self._model.generate_content_async(
                 prompt,
                 generation_config={
@@ -71,6 +82,7 @@ class GeminiProvider(AIProvider):
                     "max_output_tokens": 4096,
                 },
             )
+            record_outbound_transmitted("gemini")
 
             if not response.text:
                 raise AIProviderError("Gemini returned an empty response.")
@@ -89,6 +101,8 @@ class GeminiProvider(AIProvider):
         except json.JSONDecodeError as e:
             logger.error(f"Failed to parse Gemini JSON response: {e}")
             raise AIProviderError(f"AI returned malformed JSON: {e}")
+        except OutboundNetworkBlockedError as e:
+            raise AIProviderError(str(e))
         except AIProviderError:
             raise
         except Exception as e:
@@ -98,6 +112,7 @@ class GeminiProvider(AIProvider):
     async def generate_text(self, prompt: str) -> str:
         """Call Gemini and return plain text."""
         try:
+            guard_gemini_outbound("generate_text")
             response = await self._model.generate_content_async(
                 prompt,
                 generation_config={
@@ -105,12 +120,15 @@ class GeminiProvider(AIProvider):
                     "max_output_tokens": 2048,
                 },
             )
+            record_outbound_transmitted("gemini")
 
             if not response.text:
                 raise AIProviderError("Gemini returned an empty response.")
 
             return response.text.strip()
 
+        except OutboundNetworkBlockedError as e:
+            raise AIProviderError(str(e))
         except AIProviderError:
             raise
         except Exception as e:

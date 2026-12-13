@@ -22,9 +22,9 @@ class LifecycleProviderRegistry:
     Registry for managing and retrieving configured LifecycleProvider implementations.
 
     Guarantees:
-    - Explicit provider naming (e.g. 'mock', 'nexar').
+    - Explicit provider naming (e.g. 'mock', 'digikey').
     - Unknown provider names raise UnknownProviderError.
-    - Unconfigured providers raise ProviderNotConfiguredError.
+    - Decommissioned or unconfigured providers raise ProviderNotConfiguredError.
     - No credentials are hardcoded.
     - No silent fallback to mock on provider failure.
     """
@@ -37,19 +37,19 @@ class LifecycleProviderRegistry:
         # Register default mock provider
         self.register_provider("mock", MockLifecycleProvider())
 
-        # Register lazy factory for Nexar
-        self.register_factory("nexar", self._create_nexar_provider)
+        # Register lazy factory for DigiKey (live production provider)
+        self.register_factory("digikey", self._create_digikey_provider)
 
-    def _create_nexar_provider(self) -> LifecycleProvider:
+    def _create_digikey_provider(self) -> LifecycleProvider:
         from app.config import settings
-        from .nexar_client import NexarClient
-        from .nexar_provider import NexarLifecycleProvider
+        from .digikey_client import DigiKeyClient
+        from .digikey_provider import DigiKeyLifecycleProvider
 
-        if not settings.NEXAR_CLIENT_ID or not settings.NEXAR_CLIENT_SECRET:
+        if not settings.DIGIKEY_CLIENT_ID or not settings.DIGIKEY_CLIENT_SECRET:
             raise ProviderNotConfiguredError(
-                "Nexar provider credentials (NEXAR_CLIENT_ID / NEXAR_CLIENT_SECRET) are not configured."
+                "DigiKey provider credentials (DIGIKEY_CLIENT_ID / DIGIKEY_CLIENT_SECRET) are not configured."
             )
-        return NexarLifecycleProvider(client=NexarClient())
+        return DigiKeyLifecycleProvider(client=DigiKeyClient())
 
     def register_provider(self, name: str, provider: LifecycleProvider) -> None:
         key = name.lower().strip()
@@ -72,6 +72,12 @@ class LifecycleProviderRegistry:
             provider = self._factories[key]()
             self._providers[key] = provider
             return provider
+
+        if key == "nexar":
+            raise ProviderNotConfiguredError(
+                "Lifecycle provider 'nexar' has been decommissioned and removed from live execution. "
+                "Configure 'digikey' as the active lifecycle provider."
+            )
 
         # Known secondary providers that are not yet implemented / configured
         if key in ("z2data", "siliconexpert"):
@@ -104,6 +110,13 @@ class LifecycleProviderRegistry:
         env_provider = getattr(settings, "LIFECYCLE_PROVIDER", None)
         target = env_provider.lower().strip() if env_provider else self._default_provider_name
         return self.get_provider(target)
+
+    async def aclose_all(self) -> None:
+        """Close async resources for all instantiated providers safely."""
+        for provider in self._providers.values():
+            aclose = getattr(provider, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
 
 # Global singleton registry instance

@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,11 +11,22 @@ from app.api.v1.api import api_router
 from app.api.v1.deps import get_current_user
 from app.models.models import User
 from app.schemas.user import UserOut
+from app.services.lifecycle.registry import provider_registry
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        yield
+    finally:
+        await provider_registry.aclose_all()
+
 
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     debug=settings.DEBUG,
+    lifespan=lifespan,
 )
 
 # Set up CORS middleware per configured origins
@@ -35,8 +47,8 @@ async def health_check(db: AsyncSession = Depends(get_db)):
     try:
         # Run a simple query to verify db connection is alive
         await db.execute(text("SELECT 1"))
-    except Exception as e:
-        db_status = f"Unhealthy: {str(e)}"
+    except Exception:
+        db_status = "Unhealthy"
         
     return {
         "status": "online",

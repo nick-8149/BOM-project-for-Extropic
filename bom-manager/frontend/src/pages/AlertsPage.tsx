@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { apiRequest } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { Bell, AlertTriangle, ShieldAlert, AlertCircle, Info, CheckCircle2, Bot, BrainCircuit, X, Search, FileText } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 
@@ -21,7 +22,8 @@ interface Alert {
 }
 
 export default function AlertsPage() {
-  const { token } = useAuth();
+  const { token, user } = useAuth();
+  const { showToast } = useToast();
   const navigate = useNavigate();
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [loading, setLoading] = useState(true);
@@ -59,10 +61,10 @@ export default function AlertsPage() {
     try {
       await apiRequest('/api/v1/alerts/run', { method: 'POST', token });
       await fetchAlerts();
-      // Force trigger an unread count update if we had a global state for it
       window.dispatchEvent(new Event('alerts-updated'));
+      showToast('Alert rules evaluated successfully.', 'success');
     } catch (err: any) {
-      alert("Failed to run engine: " + err.message);
+      showToast('Failed to run alert engine: ' + (err?.message || 'Error'), 'error');
     } finally {
       setRunning(false);
     }
@@ -124,14 +126,20 @@ export default function AlertsPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <button
-            onClick={runEngine}
-            disabled={running}
-            className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-4 py-2.5 rounded-lg transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 border border-slate-700"
-          >
-            <BrainCircuit className={`w-4 h-4 ${running ? 'animate-pulse text-blue-400' : 'text-blue-500'}`} />
-            {running ? 'Evaluating Rules...' : 'Run Alert Engine'}
-          </button>
+          {user?.role === 'admin' ? (
+            <button
+              onClick={runEngine}
+              disabled={running}
+              className="bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold px-4 py-2.5 rounded-lg transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 border border-slate-700"
+            >
+              <BrainCircuit className={`w-4 h-4 ${running ? 'animate-pulse text-blue-400' : 'text-blue-500'}`} />
+              {running ? 'Evaluating Rules...' : 'Run Alert Engine'}
+            </button>
+          ) : (
+            <span className="text-[11px] font-semibold text-slate-500 bg-slate-900 border border-slate-800 px-3 py-2 rounded-lg">
+              System Rule Run: Admin Only
+            </span>
+          )}
         </div>
       </div>
 

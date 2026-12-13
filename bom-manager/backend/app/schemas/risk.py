@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional
+from typing import Any, Dict, Optional
 from datetime import datetime
 
 class RiskAssessmentOut(BaseModel):
@@ -15,6 +15,14 @@ class RiskAssessmentOut(BaseModel):
     match_confidence_risk: float
     notes: Optional[str] = None
     assessed_at: datetime
+    risk_basis: Optional[str] = None
+    is_historical_evidence: bool = False
+    evidence_provider: Optional[str] = None
+    evidence_retrieved_at: Optional[datetime] = None
+    catalog_confidence: Optional[float] = None
+    identity_status: Optional[str] = None
+    compliance_evidence_status: Optional[str] = None
+    risk_contributions: Optional[Dict[str, Any]] = None
 
     class Config:
         from_attributes = True

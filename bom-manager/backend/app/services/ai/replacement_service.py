@@ -239,8 +239,15 @@ async def _persist_ai_candidate(
     model_name: str,
     db: AsyncSession,
 ):
-    """Persist or update AI analysis as a ReplacementCandidate record."""
+    """Persist or update local-catalog AI analysis as a ReplacementCandidate record.
+    Blocks persistence of DigiKey-derived content while DIGIKEY_PERSISTENT_STORAGE_CONFIRMED=False.
+    """
     from app.config import settings as app_settings
+    if not getattr(app_settings, "DIGIKEY_PERSISTENT_STORAGE_CONFIRMED", False):
+        combined_text = f"{analysis.summary} {ai_candidate.reasoning}".lower()
+        if "digikey" in combined_text:
+            logger.info("Skipping ReplacementCandidate persistence referencing DigiKey while storage unconfirmed.")
+            return
 
     # Check if a record already exists for this pair
     result = await db.execute(

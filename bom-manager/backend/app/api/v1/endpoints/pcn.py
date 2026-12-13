@@ -10,6 +10,7 @@ from app.models.models import Document, PCN, Part
 from app.schemas.pcn import DocumentOut, PCNOut, PCNCreate
 from app.api.v1.deps import get_current_user
 from app.config import settings
+from app.services.lifecycle.digikey_client import sanitize_external_url
 
 router = APIRouter()
 
@@ -30,15 +31,35 @@ async def upload_part_document(
     if not part:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Part not found")
 
+    cleaned_url = None
+    if url:
+        cleaned_url = sanitize_external_url(url)
+        if cleaned_url is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsupported or unsafe document URL.",
+            )
+
     saved_path = "online_url"
     if file:
+        max_bytes = int(getattr(settings, "MAX_UPLOAD_SIZE_MB", 50)) * 1024 * 1024
+        file_bytes = await file.read(max_bytes + 1)
+        if len(file_bytes) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Document exceeds maximum file size of {settings.MAX_UPLOAD_SIZE_MB} MB.",
+            )
+        if not file_bytes:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded document file is empty.")
+
         os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
         file_id = str(uuid.uuid4())
-        ext = os.path.splitext(file.filename)[1]
+        safe_name = os.path.basename(file.filename or "")
+        ext = os.path.splitext(safe_name)[1].lower()
+        if ext not in {".pdf", ".txt", ".csv", ".xlsx", ".xls", ".doc", ".docx", ".png", ".jpg", ".jpeg"}:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported document file extension")
         saved_filename = f"doc_{file_id}{ext}"
         saved_path = os.path.join(settings.UPLOAD_DIR, saved_filename)
-        
-        file_bytes = await file.read()
         with open(saved_path, "wb") as f:
             f.write(file_bytes)
 
@@ -47,7 +68,7 @@ async def upload_part_document(
         document_type=document_type,
         title=title,
         file_path=saved_path,
-        url=url
+        url=cleaned_url
     )
     db.add(db_doc)
     await db.commit()
@@ -76,13 +97,22 @@ async def create_pcn(
     if not part_result.scalars().first():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Part not found")
 
+    cleaned_doc_link = None
+    if pcn_in.document_link:
+        cleaned_doc_link = sanitize_external_url(pcn_in.document_link)
+        if cleaned_doc_link is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsupported or unsafe PCN document link.",
+            )
+
     db_pcn = PCN(
         part_id=pcn_in.part_id,
         pcn_number=pcn_in.pcn_number,
         change_type=pcn_in.change_type,
         description=pcn_in.description,
         effective_date=pcn_in.effective_date,
-        document_link=pcn_in.document_link
+        document_link=cleaned_doc_link
     )
     db.add(db_pcn)
     await db.commit()

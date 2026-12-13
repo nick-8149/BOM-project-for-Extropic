@@ -19,6 +19,28 @@ import IdentityResolutionPage from './pages/IdentityResolutionPage';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
 
+function AdminRoute({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
+  if (!user || user.role !== 'admin') {
+    return (
+      <div className="max-w-lg mx-auto mt-16 bg-slate-900 border border-red-500/30 rounded-2xl p-8 text-center space-y-4">
+        <div className="text-xs font-bold uppercase tracking-widest text-red-400">HTTP 403 • Restricted Access</div>
+        <h2 className="text-xl font-bold text-slate-100">Administrator Privileges Required</h2>
+        <p className="text-sm text-slate-400">
+          Your account ({user?.role || 'guest'}) is not authorized to access administration controls.
+        </p>
+        <a
+          href="/"
+          className="inline-block bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold px-4 py-2 rounded-lg transition-colors"
+        >
+          Return to Dashboard
+        </a>
+      </div>
+    );
+  }
+  return <>{children}</>;
+}
+
 function ProtectedRoutes() {
   const { user, isLoading } = useAuth();
 
@@ -55,7 +77,7 @@ function ProtectedRoutes() {
         <Route path="/ai-replacements" element={<AIReplacementsPage />} />
         <Route path="/alerts" element={<AlertsPage />} />
         <Route path="/reports" element={<ReportsPage />} />
-        <Route path="/admin" element={<AdminPage />} />
+        <Route path="/admin" element={<AdminRoute><AdminPage /></AdminRoute>} />
       </Routes>
     </Layout>
   );

@@ -1,8 +1,24 @@
 import { useState, useEffect } from 'react';
 import { apiRequest } from '../api/client';
+import {
+  getAllTransientVerifications,
+  getTransientVerification,
+  type DashboardProvenance,
+} from '../api/identityClient';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useNavigate, Link } from 'react-router-dom';
+import {
+  formatFreshnessDisplay,
+  formatProviderLabel,
+  formatQuotaSummary,
+  formatVerifiedTimestamp,
+} from '../utils/lifecycleProvider';
+import {
+  isUsableTransientEvaluation,
+  reconcileDashboardMetrics,
+  type SessionSyncItem,
+} from '../utils/sessionReconciliation';
 import { 
   ResponsiveContainer, PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, Tooltip 
 } from 'recharts';
@@ -14,10 +30,20 @@ import {
 
 interface SummaryData {
   total_components: number;
+  total_bom_items?: number;
+  unique_components?: number;
+  catalog_parts_count?: number;
   matched_components: number;
+  catalog_matches?: number;
+  unmatched_components?: number;
+  verified_manufacturer_identities?: number;
+  unresolved_identities?: number;
+  verified_lifecycle_coverage?: number;
+  verified_lifecycle_pct?: number;
   high_risk_components: number;
   obsolete_components: number;
   compliance_issues: number;
+  unverified_compliance_count?: number;
   total_boms: number;
 }
 
@@ -29,6 +55,10 @@ interface ComponentRequiringAttention {
   priority: string;
   lifecycle: string;
   provenance?: string;
+  freshness_status?: string;
+  refresh_required?: boolean;
+  retrieved_at?: string | null;
+  is_cached?: boolean;
   bom_id: string;
   bom_name: string;
 }
@@ -80,6 +110,7 @@ interface AlertItem {
 
 interface DashboardOverview {
   summary: SummaryData;
+  provenance?: DashboardProvenance;
   lifecycle_distribution: Record<string, number>;
   risk_distribution: Record<string, number>;
   components_requiring_attention: ComponentRequiringAttention[];
@@ -98,6 +129,7 @@ interface DashboardOverview {
   supplier_risk: SupplierRiskData;
   replacement_opportunities: ReplacementOpportunity[];
   recent_alerts: AlertItem[];
+  session_sync_items?: SessionSyncItem[];
 }
 
 export default function DashboardPage() {
@@ -182,8 +214,7 @@ export default function DashboardPage() {
     );
   }
 
-  // Fallback defaults
-  const summary = data?.summary || {
+  const baseSummary = data?.summary || {
     total_components: 0,
     matched_components: 0,
     high_risk_components: 0,
@@ -191,8 +222,29 @@ export default function DashboardPage() {
     compliance_issues: 0,
     total_boms: 0
   };
+  const provenance = data?.provenance;
+  const reconciled = reconcileDashboardMetrics(
+    baseSummary,
+    data?.lifecycle_distribution || {},
+    data?.risk_distribution || {},
+    data?.compliance_overview || { compliant: 0, non_compliant: 0, unknown: 0 },
+    provenance,
+    data?.session_sync_items,
+    (row) => getTransientVerification(row.part_number, row.bom_item_id, row.resolved_mpn, row.canonical_manufacturer),
+    getAllTransientVerifications()
+  );
 
-  const lifecycleData = Object.entries(data?.lifecycle_distribution || {}).map(([name, value]) => {
+  const summary = {
+    ...baseSummary,
+    verified_lifecycle_coverage: reconciled.verified_lifecycle_coverage,
+    verified_lifecycle_pct: reconciled.verified_lifecycle_pct,
+    obsolete_components: reconciled.obsolete_components,
+    high_risk_components: reconciled.high_risk_components,
+    compliance_issues: reconciled.compliance_issues,
+    unverified_compliance_count: reconciled.unverified_compliance_count,
+  };
+
+  const lifecycleData = Object.entries(reconciled.lifecycle_distribution).map(([name, value]) => {
     let fill = '#6b7280'; // grey
     if (name.toUpperCase() === 'ACTIVE') fill = '#10b981'; // status-active
     else if (name.toUpperCase() === 'NRND') fill = '#f59e0b'; // status-nrnd
@@ -201,7 +253,7 @@ export default function DashboardPage() {
     return { name, value, fill };
   }).filter(d => d.value > 0);
 
-  const riskData = Object.entries(data?.risk_distribution || {}).map(([name, value]) => {
+  const riskData = Object.entries(reconciled.risk_distribution).map(([name, value]) => {
     let fill = '#3b82f6'; // blue
     if (name.toUpperCase() === 'CRITICAL') fill = '#7f1d1d'; // deep red
     else if (name.toUpperCase() === 'HIGH') fill = '#ef4444'; // red
@@ -211,9 +263,23 @@ export default function DashboardPage() {
   });
 
   const totalCatalogParts = summary.total_components;
+  const totalBomLines = summary.total_bom_items ?? summary.total_components;
   const matchRate = summary.total_components > 0 
     ? Math.round((summary.matched_components / summary.total_components) * 100) 
     : 0;
+
+  const activeProviderLabel = provenance
+    ? provenance.provider_display_name || formatProviderLabel(provenance.active_provider)
+    : 'Unknown Source';
+  const transientVerifiedCount = reconciled.session_transient_unique_count;
+  const verifiedTotal = reconciled.effective_verified_real_unique;
+  const effectiveHistoricalUnique = reconciled.effective_historical_nexar_unique;
+  const effectiveFreshUnique = reconciled.effective_fresh_unique;
+  const effectiveCompliancePct = totalBomLines > 0
+    ? Math.round(((reconciled.compliance_overview.compliant + reconciled.compliance_overview.not_applicable) / totalBomLines) * 1000) / 10
+    : 0;
+  const quotaSummary = formatQuotaSummary(provenance?.rate_limit, provenance?.counter_scope);
+  const dkGuard = (provenance as unknown as { outbound_guard?: { digikey?: { attempted?: number; blocked?: number; transmitted?: number } } })?.outbound_guard?.digikey;
 
   return (
     <div className="space-y-8 animate-fadeIn text-slate-200">
@@ -290,28 +356,30 @@ export default function DashboardPage() {
 
       {/* ── SECTION 2 — KPI CARDS ── */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-4">
-        {/* KPI 1: Total Components */}
+        {/* KPI 1: Total BOM Items */}
         <div className="glass-panel rounded-2xl p-5 flex flex-col justify-between hover:border-slate-700 transition-all duration-200 group">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Total Components</span>
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Total BOM Items</span>
             <Cpu className="w-4 h-4 text-blue-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-3">
-            <div className="text-2xl font-black text-white leading-none">{summary.total_components}</div>
-            <div className="text-[9px] text-slate-500 font-semibold mt-1">Unique active part records</div>
+            <div className="text-2xl font-black text-white leading-none">{summary.total_bom_items ?? summary.total_components}</div>
+            <div className="text-[9px] text-slate-500 font-semibold mt-1">
+              {summary.unique_components ?? summary.total_components} unique • {summary.catalog_parts_count ?? 0} catalog parts
+            </div>
           </div>
         </div>
 
-        {/* KPI 2: Matched Components */}
+        {/* KPI 2: Catalog Matches */}
         <div className="glass-panel rounded-2xl p-5 flex flex-col justify-between hover:border-slate-700 transition-all duration-200 group">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Matched Parts</span>
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Catalog Matches</span>
             <CheckCircle className="w-4 h-4 text-emerald-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-3">
-            <div className="text-2xl font-black text-white leading-none">{summary.matched_components}</div>
+            <div className="text-2xl font-black text-white leading-none">{summary.catalog_matches ?? summary.matched_components}</div>
             <div className="text-[9px] text-emerald-400 font-bold mt-1">
-              {matchRate}% resolved match
+              {matchRate}% in local catalog • {summary.unmatched_components ?? 0} not in catalog
             </div>
           </div>
         </div>
@@ -331,24 +399,42 @@ export default function DashboardPage() {
         {/* KPI 4: Obsolete */}
         <div className="glass-panel rounded-2xl p-5 flex flex-col justify-between hover:border-slate-700 transition-all duration-200 group">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Obsolete parts</span>
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Confirmed Obsolete</span>
             <AlertTriangle className="w-4 h-4 text-amber-500 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-3">
             <div className="text-2xl font-black text-white leading-none">{summary.obsolete_components}</div>
-            <div className="text-[9px] text-red-400 font-bold mt-1">Immediate redesign review</div>
+            <div className="text-[9px] font-bold mt-1 text-slate-400">
+              {summary.obsolete_components > 0 ? (
+                <span className="text-red-400">Immediate redesign review</span>
+              ) : (summary.verified_lifecycle_coverage ?? 0) < totalBomLines ? (
+                <span className="text-amber-400">
+                  0 confirmed ({summary.verified_lifecycle_coverage ?? 0} verified • {Math.max(0, totalBomLines - (summary.verified_lifecycle_coverage ?? 0))} unverified)
+                </span>
+              ) : (
+                <span className="text-emerald-400">All {totalBomLines} lines verified non-obsolete</span>
+              )}
+            </div>
           </div>
         </div>
 
         {/* KPI 5: Compliance */}
         <div className="glass-panel rounded-2xl p-5 flex flex-col justify-between hover:border-slate-700 transition-all duration-200 group">
           <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Compliance issues</span>
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Compliance Violations</span>
             <ShieldCheck className="w-4 h-4 text-teal-400 group-hover:scale-110 transition-transform" />
           </div>
           <div className="mt-3">
             <div className="text-2xl font-black text-white leading-none">{summary.compliance_issues}</div>
-            <div className="text-[9px] text-slate-500 font-semibold mt-1">RoHS directive violations</div>
+            <div className="text-[9px] text-slate-400 font-semibold mt-1">
+              {summary.compliance_issues > 0 ? (
+                <span className="text-red-400">{summary.compliance_issues} non-compliant • {summary.unverified_compliance_count ?? 0} unverified</span>
+              ) : (
+                <span>
+                  0 confirmed ({reconciled.compliance_overview.compliant + reconciled.compliance_overview.not_applicable} verified {effectiveCompliancePct}% • {summary.unverified_compliance_count ?? 0} unverified)
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
@@ -364,6 +450,146 @@ export default function DashboardPage() {
           </div>
         </div>
       </div>
+
+      {/* ── SECTION 2.1 — IDENTITY & VERIFICATION SEPARATION ── */}
+      <div className="glass-panel rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+        <div>
+          <div className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">Verified Mfr Identities</div>
+          <div className="text-lg font-black text-emerald-400 mt-0.5">{summary.verified_manufacturer_identities ?? 0}</div>
+          <div className="text-[10px] text-slate-500">Eligible for DigiKey lookup</div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">Unresolved Identities</div>
+          <div className="text-lg font-black text-amber-400 mt-0.5">{summary.unresolved_identities ?? 0}</div>
+          <div className="text-[10px] text-slate-500">Blocked until MPN/mfr review</div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">Verified Lifecycle Coverage</div>
+          <div className="text-lg font-black text-blue-400 mt-0.5">
+            {summary.verified_lifecycle_coverage ?? 0} / {summary.total_bom_items ?? summary.total_components}{' '}
+            <span className="text-xs font-semibold text-slate-400">({summary.verified_lifecycle_pct ?? 0}%)</span>
+          </div>
+          <div className="text-[10px] text-slate-500">Real provider evidence only</div>
+        </div>
+        <div>
+          <div className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">Not in Local Catalog</div>
+          <div className="text-lg font-black text-slate-200 mt-0.5">{summary.unmatched_components ?? 0}</div>
+          <div className="text-[10px] text-slate-500">Absent from local DB (may still verify on DigiKey)</div>
+        </div>
+      </div>
+
+      {/* ── SECTION 2.5 — LIFECYCLE PROVIDER PROVENANCE & TELEMETRY ── */}
+      {provenance && (
+        <div className="glass-panel rounded-2xl p-4 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                Lifecycle Provenance:
+              </span>
+              <span
+                className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border uppercase tracking-wider ${
+                  provenance.is_live_provider_active || provenance.is_digikey_active
+                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                    : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                }`}
+              >
+                Active: {activeProviderLabel}
+              </span>
+              <span className="text-[11px] text-slate-300 font-semibold">
+                Verified Real (Unique): <strong className="text-white">{verifiedTotal}</strong>
+                <span className="text-slate-500 ml-1.5">
+                  (Persisted DB DigiKey: {provenance.verified_digikey_records ?? 0} • Session Transient DigiKey: {transientVerifiedCount} • Persisted Hist. Nexar Only: {effectiveHistoricalUnique}{reconciled.overlapped_historical_unique > 0 ? ` [${reconciled.overlapped_historical_unique} superseded in session]` : ''})
+                </span>
+              </span>
+              {(typeof provenance.blocked_lookup_records === 'number' || typeof provenance.failed_lookup_records === 'number') && (
+                <span className="text-[11px] text-slate-400">
+                  Blocked: <strong className="text-amber-400">{provenance.blocked_lookup_records ?? 0}</strong> • Failed:{' '}
+                  <strong className="text-red-400">{provenance.failed_lookup_records ?? 0}</strong>
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+              <span>
+                Auth Calls: <strong className="text-slate-200">{provenance.provider_metrics ? provenance.provider_metrics.auth_requests : (dkGuard?.transmitted ? dkGuard.transmitted : 0)}</strong>
+                {' • '}
+                Product Calls: <strong className="text-slate-200">{provenance.provider_metrics ? provenance.provider_metrics.product_requests : 0}</strong>
+                {dkGuard && typeof dkGuard.blocked === 'number' && dkGuard.blocked > 0 && (
+                  <>
+                    {' • '}Blocked Outbound: <strong className="text-amber-400">{dkGuard.blocked}</strong>
+                  </>
+                )}
+              </span>
+              <span>
+                Daily Quota:{' '}
+                <strong className={quotaSummary.isExhausted ? 'text-amber-400' : 'text-slate-200'}>
+                  {quotaSummary.remainingText}
+                </strong>{' '}
+                / {quotaSummary.limitText}
+              </span>
+              <span className="text-[10px] text-slate-500">{quotaSummary.scopeLabel}</span>
+            </div>
+          </div>
+
+          {quotaSummary.isExhausted && (
+            <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+              <span>
+                Daily {activeProviderLabel} API quota is exhausted. Subsequent uncached lookups are halted; verified cached database records remain available.
+              </span>
+            </div>
+          )}
+
+          {(provenance.freshness_summary || provenance.cache_policy) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/60 text-[11px] text-slate-400">
+              {provenance.freshness_summary && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                    Cache Freshness:
+                  </span>
+                  <span className="text-emerald-400 font-semibold">
+                    Fresh: {effectiveFreshUnique}
+                  </span>
+                  <span className="text-slate-700">•</span>
+                  <span className="text-amber-400 font-semibold">
+                    Stale: {provenance.freshness_summary.stale}
+                  </span>
+                  {typeof provenance.freshness_summary.historical === 'number' && (
+                    <>
+                      <span className="text-slate-700">•</span>
+                      <span className="text-amber-300 font-semibold">
+                        Historical: {effectiveHistoricalUnique}
+                      </span>
+                    </>
+                  )}
+                  <span className="text-slate-700">•</span>
+                  <span className="text-red-400 font-semibold">
+                    Expired: {provenance.freshness_summary.expired}
+                  </span>
+                  {provenance.freshness_summary.unknown > 0 && (
+                    <>
+                      <span className="text-slate-700">•</span>
+                      <span className="text-slate-400 font-semibold">
+                        Unknown Age: {provenance.freshness_summary.unknown}
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
+              {provenance.cache_policy && (
+                <span className="text-[10px] text-slate-500">
+                  DigiKey Cache Policy:{' '}
+                  <strong className={provenance.cache_policy.persistent_storage_confirmed ? 'text-emerald-400' : 'text-amber-400'}>
+                    {provenance.cache_policy.persistent_storage_confirmed
+                      ? `Confirmed (${provenance.cache_policy.fresh_hours}h Fresh)`
+                      : 'Transient Only (Portal Terms Unconfirmed — No Local DigiKey DB Retention)'}
+                  </strong>
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ── CHARTS: SECTION 3 & SECTION 4 ── */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -499,7 +725,22 @@ export default function DashboardPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-900/60 text-xs">
-                {data.components_requiring_attention.map((item) => (
+                {data.components_requiring_attention.map((rawItem) => {
+                  const tEv = getTransientVerification(rawItem.part_number, rawItem.id);
+                  const hasLiveDk = isUsableTransientEvaluation(tEv);
+                  const item = hasLiveDk && tEv
+                    ? {
+                        ...rawItem,
+                        risk_score: tEv.transient_risk?.overall_risk_score ?? rawItem.risk_score,
+                        lifecycle: tEv.lifecycle_status || rawItem.lifecycle,
+                        provenance: 'digikey',
+                        freshness_status: 'FRESH',
+                        refresh_required: false,
+                        is_cached: false,
+                        retrieved_at: tEv.retrieved_at || rawItem.retrieved_at,
+                      }
+                    : rawItem;
+                  return (
                   <tr key={item.id} className="hover:bg-slate-900/40 transition-colors duration-150">
                     <td className="py-3 pl-4 font-bold text-white tracking-wide">{item.part_number}</td>
                     <td className="py-3 font-semibold text-slate-400 text-[11px]">{item.bom_name}</td>
@@ -517,28 +758,50 @@ export default function DashboardPage() {
                       </span>
                     </td>
                     <td className="py-3">
-                      <div className="flex flex-col">
-                        <span className={`text-[10px] font-bold ${
-                          !item.lifecycle || ['UNKNOWN', 'UNAVAILABLE', 'NOT AVAILABLE', 'UNRESOLVED', 'NULL'].includes(item.lifecycle.toUpperCase().trim())
-                            ? 'text-slate-400'
-                            : item.lifecycle.toUpperCase() === 'OBSOLETE' 
-                            ? 'text-red-400' 
-                            : item.lifecycle.toUpperCase() === 'NRND' 
-                            ? 'text-amber-400' 
-                            : item.lifecycle.toUpperCase() === 'ACTIVE'
-                            ? 'text-emerald-400'
-                            : 'text-slate-400'
-                        }`}>
-                          {(!item.lifecycle || ['UNKNOWN', 'UNAVAILABLE', 'NOT AVAILABLE', 'UNRESOLVED', 'NULL'].includes(item.lifecycle.toUpperCase().trim())) 
-                            ? 'Unavailable' 
-                            : item.lifecycle}
-                        </span>
-                        {item.provenance && (
-                          <span className="text-[8px] text-slate-500 font-semibold uppercase tracking-wider">
-                            {item.provenance === 'nexar' ? 'Nexar' : item.provenance === 'unresolved' ? 'Unresolved' : item.provenance}
-                          </span>
-                        )}
-                      </div>
+                      {(() => {
+                        const fresh = formatFreshnessDisplay(item.freshness_status, {
+                          refreshRequired: item.refresh_required,
+                          isCached: item.is_cached,
+                        });
+                        return (
+                          <div className="flex flex-col gap-0.5">
+                            <span className={`text-[10px] font-bold ${
+                              !item.lifecycle || ['UNKNOWN', 'UNAVAILABLE', 'NOT AVAILABLE', 'UNRESOLVED', 'NULL', 'UNAVAILABLE (EXPIRED)'].includes(item.lifecycle.toUpperCase().trim())
+                                ? 'text-slate-400'
+                                : item.lifecycle.toUpperCase() === 'OBSOLETE'
+                                ? 'text-red-400'
+                                : item.lifecycle.toUpperCase() === 'EOL' || item.lifecycle.toUpperCase() === 'DEPRECATED'
+                                ? 'text-orange-400'
+                                : item.lifecycle.toUpperCase() === 'NRND'
+                                ? 'text-amber-400'
+                                : item.lifecycle.toUpperCase() === 'ACTIVE'
+                                ? 'text-emerald-400'
+                                : 'text-slate-400'
+                            }`}>
+                              {(!item.lifecycle || ['UNKNOWN', 'UNAVAILABLE', 'NOT AVAILABLE', 'UNRESOLVED', 'NULL'].includes(item.lifecycle.toUpperCase().trim()))
+                                ? 'Unavailable'
+                                : item.lifecycle}
+                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {item.provenance && (
+                                <span className="text-[8px] text-slate-500 font-semibold uppercase tracking-wider">
+                                  {formatProviderLabel(item.provenance)}
+                                </span>
+                              )}
+                              {item.freshness_status && (
+                                <span className={`text-[8px] font-bold uppercase px-1 rounded ${fresh.badgeClass}`}>
+                                  {fresh.label}
+                                </span>
+                              )}
+                            </div>
+                            {item.retrieved_at && (
+                              <span className="text-[8px] text-slate-600 font-mono">
+                                {formatVerifiedTimestamp(item.retrieved_at)}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 pr-4 text-right space-x-2">
                       <Link 
@@ -556,7 +819,8 @@ export default function DashboardPage() {
                       </Link>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -580,12 +844,12 @@ export default function DashboardPage() {
               <div>
                 <div className="flex justify-between text-xs font-bold text-slate-400 mb-1">
                   <span>RoHS Compliant</span>
-                  <span>{data?.compliance_overview.compliant} Parts ({Math.round((data?.compliance_overview.compliant || 0) / (totalCatalogParts || 1) * 100)}%)</span>
+                  <span>{reconciled.compliance_overview.compliant} Parts ({(Math.round((reconciled.compliance_overview.compliant || 0) / (totalBomLines || 1) * 1000) / 10)}%)</span>
                 </div>
                 <div className="w-full bg-slate-900 rounded-full h-2">
                   <div 
                     className="bg-emerald-500 h-2 rounded-full" 
-                    style={{ width: `${Math.round((data?.compliance_overview.compliant || 0) / (totalCatalogParts || 1) * 100)}%` }} 
+                    style={{ width: `${Math.round((reconciled.compliance_overview.compliant || 0) / (totalBomLines || 1) * 1000) / 10}%` }} 
                   />
                 </div>
               </div>
@@ -594,12 +858,12 @@ export default function DashboardPage() {
               <div>
                 <div className="flex justify-between text-xs font-bold text-slate-400 mb-1">
                   <span className="text-red-400">Non-Compliant (Violations)</span>
-                  <span className="text-red-400">{data?.compliance_overview.non_compliant} Parts ({Math.round((data?.compliance_overview.non_compliant || 0) / (totalCatalogParts || 1) * 100)}%)</span>
+                  <span className="text-red-400">{reconciled.compliance_overview.non_compliant} Parts ({(Math.round((reconciled.compliance_overview.non_compliant || 0) / (totalBomLines || 1) * 1000) / 10)}%)</span>
                 </div>
                 <div className="w-full bg-slate-900 rounded-full h-2">
                   <div 
                     className="bg-red-500 h-2 rounded-full" 
-                    style={{ width: `${Math.round((data?.compliance_overview.non_compliant || 0) / (totalCatalogParts || 1) * 100)}%` }} 
+                    style={{ width: `${Math.round((reconciled.compliance_overview.non_compliant || 0) / (totalBomLines || 1) * 1000) / 10}%` }} 
                   />
                 </div>
               </div>
@@ -608,12 +872,12 @@ export default function DashboardPage() {
               <div>
                 <div className="flex justify-between text-xs font-bold text-slate-400 mb-1">
                   <span>Unknown / Unverified</span>
-                  <span>{data?.compliance_overview.unknown} Parts ({Math.round((data?.compliance_overview.unknown || 0) / (totalCatalogParts || 1) * 100)}%)</span>
+                  <span>{reconciled.compliance_overview.unknown} Parts ({(Math.round((reconciled.compliance_overview.unknown || 0) / (totalBomLines || 1) * 1000) / 10)}%)</span>
                 </div>
                 <div className="w-full bg-slate-900 rounded-full h-2">
                   <div 
                     className="bg-slate-700 h-2 rounded-full" 
-                    style={{ width: `${Math.round((data?.compliance_overview.unknown || 0) / (totalCatalogParts || 1) * 100)}%` }} 
+                    style={{ width: `${Math.round((reconciled.compliance_overview.unknown || 0) / (totalBomLines || 1) * 1000) / 10}%` }} 
                   />
                 </div>
               </div>
@@ -643,7 +907,7 @@ export default function DashboardPage() {
               {/* Matched items */}
               <div>
                 <div className="flex justify-between text-xs font-bold text-slate-400 mb-1">
-                  <span>Matched Items</span>
+                  <span>Local Catalog Matched</span>
                   <span>{data?.match_quality.matched} Items ({Math.round((data?.match_quality.matched || 0) / ((data?.match_quality.matched || 0) + (data?.match_quality.review || 0) + (data?.match_quality.unmatched || 0) || 1) * 100)}%)</span>
                 </div>
                 <div className="w-full bg-slate-900 rounded-full h-2">
@@ -657,7 +921,7 @@ export default function DashboardPage() {
               {/* Review items */}
               <div>
                 <div className="flex justify-between text-xs font-bold text-slate-400 mb-1">
-                  <span>Manual Review Needed</span>
+                  <span>Catalog Review Needed</span>
                   <span>{data?.match_quality.review} Items ({Math.round((data?.match_quality.review || 0) / ((data?.match_quality.matched || 0) + (data?.match_quality.review || 0) + (data?.match_quality.unmatched || 0) || 1) * 100)}%)</span>
                 </div>
                 <div className="w-full bg-slate-900 rounded-full h-2">
@@ -671,7 +935,7 @@ export default function DashboardPage() {
               {/* Unmatched items */}
               <div>
                 <div className="flex justify-between text-xs font-bold text-slate-400 mb-1">
-                  <span>Unmatched Items</span>
+                  <span>Not in Local Catalog</span>
                   <span>{data?.match_quality.unmatched} Items ({Math.round((data?.match_quality.unmatched || 0) / ((data?.match_quality.matched || 0) + (data?.match_quality.review || 0) + (data?.match_quality.unmatched || 0) || 1) * 100)}%)</span>
                 </div>
                 <div className="w-full bg-slate-900 rounded-full h-2">

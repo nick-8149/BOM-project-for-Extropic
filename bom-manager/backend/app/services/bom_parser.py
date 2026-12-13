@@ -1,7 +1,11 @@
 import io
+import math
+import os
 import pandas as pd
 from typing import List, Dict, Any, Tuple
 from fastapi import HTTPException, status
+
+from app.config import settings
 
 REQUIRED_COLUMNS = ["part_number"]
 
@@ -46,6 +50,18 @@ COLUMN_MAPPINGS = {
     "supplier name / supplier part number": "supplier_name"
 }
 
+def _clean_text_cell(val) -> str:
+    """Safely convert a raw CSV/Excel cell to stripped string without .0 integer artifacts."""
+    if pd.isna(val) or val is None:
+        return ""
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return str(int(val))
+    text = str(val).strip()
+    if text.lower() in {"nan", "none"}:
+        return ""
+    return text
+
+
 def parse_and_validate_bom(file_bytes: bytes, filename: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Parses BOM bytes into rows and performs structural validations:
@@ -54,8 +70,20 @@ def parse_and_validate_bom(file_bytes: bytes, filename: str) -> Tuple[List[Dict[
     - Checks for required columns
     - Detects empty values and duplicate rows
     """
-    # 1. Validate File Format
-    ext = filename.lower().split('.')[-1] if '.' in filename else ''
+    # 1. Validate Filename & Format
+    safe_name = os.path.basename((filename or "").strip())
+    if not safe_name or "\x00" in safe_name or ".." in (filename or "").replace("\\", "/").split("/"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or unsafe BOM filename.",
+        )
+    if not file_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded BOM file is empty.",
+        )
+
+    ext = safe_name.lower().split('.')[-1] if '.' in safe_name else ''
     is_csv = ext == 'csv'
     is_xlsx = ext in ('xlsx', 'xls')
     
@@ -74,10 +102,10 @@ def parse_and_validate_bom(file_bytes: bytes, filename: str) -> Tuple[List[Dict[
     # 2. Load File into Pandas
     try:
         if is_csv:
-            df = pd.read_csv(io.BytesIO(file_bytes))
+            df = pd.read_csv(io.BytesIO(file_bytes), dtype=object)
         else:
-            # For Excel, load first with no header to inspect rows
-            df_raw = pd.read_excel(io.BytesIO(file_bytes), header=None)
+            # For Excel, load first with no header using dtype=object to prevent float64 part-number corruption
+            df_raw = pd.read_excel(io.BytesIO(file_bytes), header=None, dtype=object)
             
             # Find the first row that looks like it has part number or column headers
             part_keywords = ["part number", "part_number", "part_no", "part no", "mpn", "part#", "part #", "p/n", "component number", "component no"]
@@ -102,7 +130,7 @@ def parse_and_validate_bom(file_bytes: bytes, filename: str) -> Tuple[List[Dict[
                 df = df.reset_index(drop=True)
             else:
                 # Fallback to standard reading
-                df = pd.read_excel(io.BytesIO(file_bytes))
+                df = pd.read_excel(io.BytesIO(file_bytes), dtype=object)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -156,45 +184,75 @@ def parse_and_validate_bom(file_bytes: bytes, filename: str) -> Tuple[List[Dict[
         df["manufacturer_name"] = ""
 
     # 4. Fill defaults and sanitize
-    if "quantity" in df.columns:
-        df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(1.0)
+    max_rows = int(getattr(settings, "MAX_BOM_ROWS", 5000))
+    if len(df) > max_rows:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"BOM exceeds maximum allowed row limit of {max_rows} rows.",
+        )
+
+    has_quantity_column = "quantity" in df.columns
+    if has_quantity_column:
+        raw_qty = pd.to_numeric(df["quantity"], errors="coerce")
+        if (raw_qty.dropna() < 0).any() or not all(math.isfinite(float(x)) for x in raw_qty.dropna()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="BOM contains invalid negative or non-finite component quantities.",
+            )
+        # Preserve missing/blank quantities as None rather than fabricating 1.0
+        df["quantity"] = raw_qty.where(raw_qty.notna(), None)
     else:
-        df["quantity"] = 1.0
+        # Preserve absent quantity column as None rather than silently assuming 1.0
+        df["quantity"] = None
         
     if "part_description" not in df.columns:
         df["part_description"] = ""
     if "supplier_name" not in df.columns:
         df["supplier_name"] = ""
 
-    # Clean text values
-    df["part_number"] = df["part_number"].astype(str).str.strip()
-    df["manufacturer_name"] = df["manufacturer_name"].astype(str).str.strip()
-    df["part_description"] = df["part_description"].fillna("").astype(str).str.strip()
-    df["supplier_name"] = df["supplier_name"].fillna("").astype(str).str.strip()
+    # Clean text values safely without turning NaN into literal "nan" or ints into ".0"
+    df["part_number"] = df["part_number"].map(_clean_text_cell)
+    df["manufacturer_name"] = df["manufacturer_name"].map(_clean_text_cell)
+    df["part_description"] = df["part_description"].map(_clean_text_cell)
+    df["supplier_name"] = df["supplier_name"].map(_clean_text_cell)
 
     total_rows = len(df)
     
-    # 5. Detect missing values in critical columns
-    missing_part_rows = df[df["part_number"] == ""].index.tolist()
-    missing_mfr_rows = df[df["manufacturer_name"] == ""].index.tolist()
+    # 5. Detect missing values in critical columns and skip repeated header rows
+    header_repeat_mask = (
+        df["part_number"].str.lower().isin({"part number", "part_number", "part_no", "part no", "mpn", "p/n", "component number", "component no"})
+        & df["manufacturer_name"].str.lower().isin({"", "manufacturer", "mfg", "mfr", "make", "brand"})
+    )
+    empty_pn_mask = df["part_number"].isin(["", "nan", "None"]) | header_repeat_mask
+    missing_part_rows = df[empty_pn_mask].index.tolist()
+    missing_mfr_rows = df[df["manufacturer_name"].isin(["", "nan", "None"])].index.tolist()
     
-    # Drop rows missing Part Number (cannot proceed with matches)
-    df = df[df["part_number"] != ""]
+    # Drop rows missing Part Number or repeated headers, then re-index sequentially
+    df = df[~empty_pn_mask].reset_index(drop=True)
+
+    if len(df) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="BOM contains zero valid component rows with part numbers.",
+        )
 
     # 6. Detect Duplicates
     dup_mask = df.duplicated(subset=["part_number", "manufacturer_name"], keep="first")
     duplicate_count = int(dup_mask.sum())
+    missing_qty_count = int(df["quantity"].isna().sum())
     
     # Convert to records dict list
     records = []
     for idx, row in df.iterrows():
+        raw_qty_val = row["quantity"]
+        qty_val = None if pd.isna(raw_qty_val) else float(raw_qty_val)
         records.append({
             "serial_number": int(idx + 1),
             "original_part_number": row["part_number"],
             "original_manufacturer": row["manufacturer_name"],
             "original_supplier": row["supplier_name"],
             "original_description": row["part_description"],
-            "quantity": float(row["quantity"])
+            "quantity": qty_val,
         })
         
     validation_summary = {
@@ -202,7 +260,9 @@ def parse_and_validate_bom(file_bytes: bytes, filename: str) -> Tuple[List[Dict[
         "valid_rows": len(records),
         "missing_part_numbers": len(missing_part_rows),
         "missing_manufacturer_names": len(missing_mfr_rows),
-        "duplicate_rows": duplicate_count
+        "duplicate_rows": duplicate_count,
+        "has_quantity_column": has_quantity_column,
+        "missing_quantities": missing_qty_count,
     }
     
     return records, validation_summary

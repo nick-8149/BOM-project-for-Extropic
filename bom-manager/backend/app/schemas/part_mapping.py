@@ -5,6 +5,7 @@ from datetime import datetime
 class PartNumberMappingBase(BaseModel):
     internal_part_number: str
     manufacturer_id: Optional[str] = None
+    manufacturer_name: Optional[str] = None
     manufacturer_part_number: Optional[str] = None
     mapping_source: Optional[str] = None
     notes: Optional[str] = None
@@ -14,6 +15,7 @@ class PartNumberMappingCreate(PartNumberMappingBase):
 
 class PartNumberMappingUpdate(BaseModel):
     manufacturer_id: Optional[str] = None
+    manufacturer_name: Optional[str] = None
     manufacturer_part_number: Optional[str] = None
     mapping_source: Optional[str] = None
     notes: Optional[str] = None

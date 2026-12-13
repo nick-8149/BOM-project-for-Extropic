@@ -152,7 +152,8 @@ async def seed_data():
                 lifecycle_status=status,
                 eol_date=eol_date,
                 years_to_eol=years_to_eol,
-                source="Manufacturer Portal Direct Sync",
+                source="Seed / Demo Catalog",
+                provider="seed/demo",
                 last_verified=datetime.date.today()
             )
             session.add(li)
@@ -163,8 +164,8 @@ async def seed_data():
                 part_id=part.id,
                 rohs_status=rohs,
                 rohs_directive_ref="EU 2011/65/EU" if rohs == "Compliant" else None,
-                certificate_link=f"https://www.docserver.com/certs/{part_number}.pdf" if rohs == "Compliant" else None,
-                notes="Verified RoHS status."
+                certificate_link=None,
+                notes="Synthetic seed data (unverified)"
             )
             session.add(ci)
 

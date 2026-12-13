@@ -11,8 +11,8 @@ from app.models.models import (
     ReplacementCandidate, BOMItem
 )
 from app.config import settings
-
 from app.models.models import AuditLog
+from app.services.compliance_policy import resolve_compliance_record
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +95,9 @@ class AlertEngine:
             if not part.lifecycle_info or not part.lifecycle_info.eol_date:
                 continue
 
-            days_to_eol = (part.lifecycle_info.eol_date - self.today).days
+            eol_val = part.lifecycle_info.eol_date
+            eol_date_only = eol_val.date() if isinstance(eol_val, datetime) else eol_val
+            days_to_eol = (eol_date_only - self.today).days
             dedup_key = f"EOL_ALERT_{part.id}"
 
             if days_to_eol <= 0:
@@ -145,9 +147,9 @@ class AlertEngine:
     async def evaluate_lifecycle(self, parts: List[Part]):
         """Evaluates static lifecycle status (e.g. Obsolete, NRND) irrespective of dates."""
         for part in parts:
-            if not part.lifecycle_info:
+            if not part.lifecycle_info or not part.lifecycle_info.lifecycle_status:
                 continue
-            status = part.lifecycle_info.lifecycle_status.lower()
+            status = part.lifecycle_info.lifecycle_status.strip().lower()
             dedup_key = f"LIFECYCLE_ALERT_{part.id}"
             
             if status in ["obsolete", "discontinued"]:
@@ -189,14 +191,13 @@ class AlertEngine:
             )
 
     async def evaluate_compliance(self, parts: List[Part]):
-        """Evaluates RoHS compliance issues."""
+        """Evaluates verified RoHS compliance issues without trusting evidenceless defaults."""
         for part in parts:
-            if not part.compliance_info:
-                continue
-            status = (part.compliance_info.rohs_status or "").lower()
+            resolved = resolve_compliance_record(part.compliance_info)
+            eff = resolved["effective_rohs_status"].upper()
             dedup_key = f"COMPLIANCE_ALERT_{part.id}"
-            
-            if status == "non-compliant":
+
+            if eff == "NON-COMPLIANT":
                 await self._upsert_alert(
                     dedup_key=dedup_key,
                     alert_type=AlertType.COMPLIANCE_ISSUE,
@@ -205,13 +206,13 @@ class AlertEngine:
                     message=f"Part {part.part_number} is marked as RoHS Non-Compliant.",
                     part_id=part.id
                 )
-            elif status == "unknown":
+            elif "UNKNOWN" in eff:
                 await self._upsert_alert(
                     dedup_key=dedup_key,
                     alert_type=AlertType.COMPLIANCE_ISSUE,
                     severity=AlertSeverity.WARNING,
-                    title="Unknown Compliance Status",
-                    message=f"Part {part.part_number} has an unknown RoHS status.",
+                    title="Unverified / Unknown Compliance Status",
+                    message=f"Part {part.part_number}: {resolved['evidence_source']}",
                     part_id=part.id
                 )
             else:

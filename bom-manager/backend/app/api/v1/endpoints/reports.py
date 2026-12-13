@@ -5,9 +5,14 @@ from sqlalchemy.orm import selectinload
 from typing import List
 
 from app.database import get_db
+from app.config import settings
+from app.models.lifecycle import PartIdentityLifecycle
 from app.models.models import BOM, BOMItem, Part, PartManufacturer, PartSupplier, RiskAssessment
+from app.services.compliance_policy import resolve_compliance_record
 from app.services.excel_exporter import create_excel_report
-from app.api.v1.deps import get_current_user
+from app.services.identity.manufacturer_parser import ManufacturerParser
+from app.services.lifecycle.trust_policy import evaluate_lifecycle_freshness, normalize_provider_name
+from app.api.v1.deps import get_authorized_bom, get_current_user
 
 router = APIRouter()
 
@@ -18,6 +23,7 @@ async def export_availability_report(
     current_user = Depends(get_current_user)
 ):
     """Availability Report: Supplier channels sourcing coverage per BOM item (R-16)."""
+    await get_authorized_bom(bom_id, current_user, db)
     result = await db.execute(
         select(BOMItem)
         .options(selectinload(BOMItem.matched_part).selectinload(Part.suppliers).selectinload(PartSupplier.supplier))
@@ -72,32 +78,50 @@ async def export_lifecycle_report(
     current_user = Depends(get_current_user)
 ):
     """Life Cycle Report: EOL predictions per matched BOM item (R-17)."""
+    await get_authorized_bom(bom_id, current_user, db)
     result = await db.execute(
         select(BOMItem)
         .options(selectinload(BOMItem.matched_part).selectinload(Part.lifecycle_info))
         .where(BOMItem.bom_id == bom_id)
     )
     items = result.scalars().all()
+    ipns = list({i.original_part_number for i in items if i.original_part_number})
+    pil_by_ipn = {}
+    if ipns:
+        pil_res = await db.execute(
+            select(PartIdentityLifecycle).where(PartIdentityLifecycle.internal_part_number.in_(ipns))
+        )
+        pil_by_ipn = {row.internal_part_number: row for row in pil_res.scalars().all()}
+    cache_ttl_days = getattr(settings, "LIFECYCLE_CACHE_TTL_DAYS", None)
     
-    headers = ["Line Item", "Original PN", "Matched PN", "Lifecycle Status", "Est. Years to EOL", "Forecast EOL Date"]
+    headers = ["Line Item", "Original PN", "Matched PN", "Lifecycle Status", "Source / Provenance", "Est. Years to EOL", "Forecast EOL Date"]
     rows = []
     
     for item in items:
         part = item.matched_part
-        status = "Unknown"
+        pil = pil_by_ipn.get(item.original_part_number)
+        status = "Unknown (Unverified)"
+        prov = "Unavailable"
         years = "—"
         eol_date = "—"
-        
-        if part and part.lifecycle_info:
-            status = part.lifecycle_info.lifecycle_status
-            years = part.lifecycle_info.years_to_eol if part.lifecycle_info.years_to_eol is not None else "—"
-            eol_date = str(part.lifecycle_info.eol_date) if part.lifecycle_info.eol_date else "—"
+
+        if pil and pil.lookup_status == "SUCCESS":
+            ev = evaluate_lifecycle_freshness(pil, ttl_days=cache_ttl_days)
+            if not ev.retention_expired and ev.risk_evidence_usable:
+                status = (pil.lifecycle_status or "UNKNOWN").upper()
+                norm_p = normalize_provider_name(pil.provider)
+                prov = "Historical Nexar" if norm_p == "nexar" else (norm_p or "Verified Provider")
+                eol_date = str(pil.end_of_life_date) if pil.end_of_life_date else "—"
+            elif ev.retention_expired:
+                status = "Unavailable (Cache Expired)"
+                prov = normalize_provider_name(pil.provider) or "digikey"
             
         rows.append([
             item.serial_number,
             item.original_part_number,
             part.part_number if part else "UNMATCHED",
             status,
+            prov,
             years,
             eol_date
         ])
@@ -122,6 +146,7 @@ async def export_rohs_report(
     current_user = Depends(get_current_user)
 ):
     """RoHS Report: Environmental compliance directives per BOM item (R-20)."""
+    await get_authorized_bom(bom_id, current_user, db)
     result = await db.execute(
         select(BOMItem)
         .options(selectinload(BOMItem.matched_part).selectinload(Part.compliance_info))
@@ -129,27 +154,21 @@ async def export_rohs_report(
     )
     items = result.scalars().all()
     
-    headers = ["Line Item", "Original PN", "Matched PN", "RoHS Status", "Directive Reference", "Certificate Link"]
+    headers = ["Line Item", "Original PN", "Matched PN", "RoHS Status", "Evidence Source", "Directive Reference", "Certificate Link"]
     rows = []
     
     for item in items:
         part = item.matched_part
-        status = "Unknown"
-        ref = "—"
-        link = "—"
-        
-        if part and part.compliance_info:
-            status = part.compliance_info.rohs_status
-            ref = part.compliance_info.rohs_directive_ref or "—"
-            link = part.compliance_info.certificate_link or "—"
+        resolved = resolve_compliance_record(part.compliance_info if part else None)
             
         rows.append([
             item.serial_number,
             item.original_part_number,
             part.part_number if part else "UNMATCHED",
-            status,
-            ref,
-            link
+            resolved["effective_rohs_status"],
+            resolved["evidence_source"],
+            resolved["directive_ref"] or "—",
+            resolved["certificate_link"] or "—"
         ])
         
     file_data = create_excel_report(
@@ -172,6 +191,7 @@ async def export_origin_report(
     current_user = Depends(get_current_user)
 ):
     """Country of Origin Report: Sourcing manufacturing locations (R-22)."""
+    await get_authorized_bom(bom_id, current_user, db)
     result = await db.execute(
         select(BOMItem)
         .options(selectinload(BOMItem.matched_part).selectinload(Part.manufacturers).selectinload(PartManufacturer.manufacturer))
@@ -195,12 +215,13 @@ async def export_origin_report(
                     pm.manufacturer.website or "—"
                 ])
         else:
+            parsed_mfrs = ManufacturerParser.parse(item.original_manufacturer or "")
             rows.append([
                 item.serial_number,
                 item.original_part_number,
                 item.matched_part.part_number if part else "UNMATCHED",
-                "Unknown",
-                "Unknown",
+                ", ".join(parsed_mfrs) if parsed_mfrs else (item.original_manufacturer or "Unknown"),
+                "Parsed from BOM MFR string" if parsed_mfrs else "Unknown",
                 "—"
             ])
             

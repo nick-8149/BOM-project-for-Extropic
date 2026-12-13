@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from datetime import datetime
@@ -6,8 +6,22 @@ from datetime import datetime
 from app.database import get_db
 from app.api.v1.deps import get_current_user
 from app.models.models import ReplacementCandidate
-from app.services.ai.schemas import AIAnalyzeRequest, AIExplainRequest, AIExplainResponse, AIReviewRequest, AIReviewResponse
+from app.services.ai.schemas import (
+    AIAnalyzeRequest,
+    AIExplainRequest,
+    AIExplainResponse,
+    AIReviewRequest,
+    AIReviewResponse,
+    HumanReplacementReviewRequest,
+    HumanReplacementReviewResponse,
+    VerifyReplaceRequest,
+    VerifyReplaceResponse,
+)
 from app.services.ai.replacement_service import analyze_replacement, explain_replacement
+from app.services.ai.verified_replacement_service import (
+    record_human_replacement_review,
+    verify_and_evaluate_replacements,
+)
 
 router = APIRouter()
 
@@ -92,3 +106,62 @@ async def submit_ai_review(
     await db.refresh(candidate)
     
     return candidate
+
+
+@router.post("/ai-verify-replace/{part_id}", response_model=VerifyReplaceResponse)
+async def run_verified_ai_replacement(
+    part_id: str,
+    request: VerifyReplaceRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """
+    Phase 9 explicit engineer-triggered workflow:
+    - Generates candidate MPNs from sanitized customer-only catalog specs (never sends DigiKey data to Gemini).
+    - Enforces strict IdentityResolver + DigiKey verification for every candidate.
+    - Runs deterministic, SI-unit-normalized compatibility evaluation across component categories.
+    - Enriches lifecycle/EOL/stock/cost transiently without persisting restricted DigiKey data.
+    """
+    result = await verify_and_evaluate_replacements(
+        part_id=part_id,
+        request=request,
+        db=db,
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Original component not found.",
+        )
+    return result
+
+
+@router.post("/human-review", response_model=HumanReplacementReviewResponse)
+async def submit_human_replacement_review(
+    request: HumanReplacementReviewRequest,
+    http_request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """
+    Record an explicit human engineering review decision in AuditLog.
+    Requires explicit limitation acknowledgment before 'approved'.
+    Never auto-modifies BOM items or persists restricted DigiKey specifications.
+    """
+    ip_addr = http_request.client.host if http_request.client else None
+    try:
+        return await record_human_replacement_review(
+            request=request,
+            user=current_user,
+            db=db,
+            ip_address=ip_addr,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )

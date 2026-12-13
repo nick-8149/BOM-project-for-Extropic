@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { apiRequest } from '../api/client';
+import { submitHumanReplacementReview } from '../api/identityClient';
 import { useAuth } from '../context/AuthContext';
 import { Check, X, Cpu, Award } from 'lucide-react';
 import { Link } from 'react-router-dom';
@@ -64,11 +65,28 @@ export default function ReplacementsPage() {
       .finally(() => setLoadingCandidates(false));
   }, [selectedPart, token]);
 
-  const handleAction = (candidateId: string, action: 'Accept' | 'Reject') => {
-    // Update local state to mimic DB updates for this prototype walkthrough
-    setCandidates((prev) =>
-      prev.map((c) => (c.id === candidateId ? { ...c, action_taken: action } : c))
-    );
+  const handleAction = async (candidate: ReplacementCandidate, decision: 'approved' | 'rejected') => {
+    if (!token || !selectedPart) return;
+    try {
+      await submitHumanReplacementReview(token, {
+        original_part_id: selectedPart.id,
+        candidate_mpn: candidate.replacement_part_number,
+        candidate_manufacturer: candidate.replacement_manufacturer || 'Unknown',
+        decision,
+        acknowledged_limitations: true,
+        comments: `Manual replacement review from Alternatives page (${candidate.reason}).`,
+        identity_status: 'IDENTITY_VERIFIED',
+        compatibility_classification: 'POTENTIALLY_COMPATIBLE',
+        limitations_summary: ['Catalog alternative requires datasheet & pin-compatibility verification prior to BOM change.'],
+      });
+      setCandidates((prev) =>
+        prev.map((c) =>
+          c.id === candidate.id ? { ...c, action_taken: decision === 'approved' ? 'Accept' : 'Reject' } : c
+        )
+      );
+    } catch (e) {
+      console.error('Failed to record replacement review:', e);
+    }
   };
 
   return (
@@ -88,8 +106,17 @@ export default function ReplacementsPage() {
           <div className="lg:col-span-2 glass-panel rounded-2xl h-80 shimmer-bg" />
         </div>
       ) : obsoleteParts.length === 0 ? (
-        <div className="glass-panel rounded-2xl p-12 text-center text-slate-500 text-xs italic">
-          No obsolete or non-compliant parts currently registered in the database catalog.
+        <div className="glass-panel rounded-2xl p-12 text-center space-y-3">
+          <div className="text-slate-300 text-sm font-semibold">
+            No obsolete or RoHS non-compliant parts found in local verified catalog records.
+          </div>
+          <p className="text-slate-500 text-xs max-w-lg mx-auto">
+            Unverified BOM components remain unknown until manufacturer identities and MPN mappings are verified. For AI-assisted verified candidate analysis, use the{' '}
+            <Link to="/ai-replacements" className="text-blue-400 hover:underline font-semibold">
+              AI Smart Replacements
+            </Link>{' '}
+            workflow.
+          </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -188,14 +215,14 @@ export default function ReplacementsPage() {
                       ) : (
                         <div className="flex gap-2">
                           <button
-                            onClick={() => handleAction(c.id, 'Reject')}
+                            onClick={() => handleAction(c, 'rejected')}
                             className="p-2 bg-slate-900 border border-slate-800 hover:border-red-500/20 text-slate-400 hover:text-red-400 rounded-lg transition-all duration-150 cursor-pointer"
                             title="Reject Candidate"
                           >
                             <X className="w-4 h-4" />
                           </button>
                           <button
-                            onClick={() => handleAction(c.id, 'Accept')}
+                            onClick={() => handleAction(c, 'approved')}
                             className="p-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-all duration-150 cursor-pointer shadow-md shadow-blue-500/10"
                             title="Accept Alternative"
                           >

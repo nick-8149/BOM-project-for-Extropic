@@ -34,11 +34,11 @@ interface User {
   email: string;
   role: string;
   is_active: boolean;
-  created_at: string;
+  created_at?: string | null;
 }
 
 export default function AdminPage() {
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, token } = useAuth();
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -46,7 +46,7 @@ export default function AdminPage() {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [role, setRole] = useState('analyst');
+  const [role, setRole] = useState('engineer');
   const [adding, setAdding] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [error, setError] = useState('');
@@ -64,11 +64,23 @@ export default function AdminPage() {
   const [aliasEvidence, setAliasEvidence] = useState('');
   const [aliasError, setAliasError] = useState('');
 
-  const fetchAliases = async () => {
+  const fetchUsers = async () => {
+    if (!token) return;
     try {
-      const data = await apiRequest<Alias[]>('/api/v1/aliases/');
+      const userList = await apiRequest<User[]>('/api/v1/auth/users', { token });
+      setUsers(userList);
+    } catch (e) {
+      if (currentUser) setUsers([currentUser as unknown as User]);
+      console.error(e);
+    }
+  };
+
+  const fetchAliases = async () => {
+    if (!token) return;
+    try {
+      const data = await apiRequest<Alias[]>('/api/v1/aliases/', { token });
       setAliases(data);
-      const candData = await apiRequest<Candidate[]>('/api/v1/aliases/candidates');
+      const candData = await apiRequest<Candidate[]>('/api/v1/aliases/candidates', { token });
       setCandidates(candData);
     } catch (e) {
       console.error(e);
@@ -76,37 +88,62 @@ export default function AdminPage() {
   };
 
   useEffect(() => {
-    if (currentUser) {
-      setUsers([currentUser as unknown as User]);
-      fetchAliases();
+    if (!token || !currentUser || currentUser.role !== 'admin') {
+      setLoading(false);
+      return;
     }
-    setLoading(false);
-  }, [currentUser]);
+    let cancelled = false;
+    setLoading(true);
+    Promise.all([fetchUsers(), fetchAliases()]).finally(() => {
+      if (!cancelled) setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, token]);
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!token) return;
     setAdding(true);
     setError('');
     try {
-      const newUser = await apiRequest<User>('/api/v1/auth/register', {
+      const newUser = await apiRequest<User>('/api/v1/auth/users', {
         method: 'POST',
-        body: { username, email, password, role }
+        body: { username, email, password, role },
+        token,
       });
       setUsers((prev) => [...prev, newUser]);
       setUsername('');
       setEmail('');
       setPassword('');
-      setRole('analyst');
+      setRole('engineer');
       setShowForm(false);
     } catch (err: any) {
-      setError(err.message || 'Registration failed');
+      setError(err.message || 'User provisioning failed');
     } finally {
       setAdding(false);
     }
   };
 
+  const handleRoleChange = async (userId: string, nextRole: string) => {
+    if (!token) return;
+    setError('');
+    try {
+      const updated = await apiRequest<User>(`/api/v1/auth/users/${userId}/role`, {
+        method: 'PATCH',
+        body: { role: nextRole },
+        token,
+      });
+      setUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
+    } catch (err: any) {
+      setError(err.message || 'Failed to update user role');
+    }
+  };
+
   const handleCreateAlias = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!token) return;
     setAliasError('');
     try {
       await apiRequest('/api/v1/aliases/', {
@@ -118,8 +155,9 @@ export default function AdminPage() {
           returned_mpn: aliasRetMpn,
           variant_type: aliasVariant,
           evidence: aliasEvidence,
-          verification_status: 'DRAFT'
-        }
+          verification_status: 'DRAFT',
+        },
+        token,
       });
       fetchAliases();
       setAliasReqMfr(''); setAliasReqMpn(''); setAliasRetMfr(''); setAliasRetMpn(''); setAliasEvidence('');
@@ -129,25 +167,31 @@ export default function AdminPage() {
   };
 
   const handleVerifyAlias = async (id: string, status: string) => {
+    if (!token) return;
+    setAliasError('');
     try {
       await apiRequest(`/api/v1/aliases/${id}?verification_status=${status}`, {
-        method: 'PUT'
+        method: 'PUT',
+        token,
       });
       fetchAliases();
     } catch (err: any) {
-      alert(err.message || 'Failed to update alias');
+      setAliasError(err.message || 'Failed to update alias');
     }
   };
 
   const handleCandidateAction = async (id: string, action: 'CONVERT' | 'REJECT') => {
+    if (!token) return;
+    setAliasError('');
     try {
       await apiRequest(`/api/v1/aliases/candidates/${id}/convert`, {
         method: 'POST',
-        body: { action }
+        body: { action },
+        token,
       });
       fetchAliases();
     } catch (err: any) {
-      alert(err.message || `Failed to ${action.toLowerCase()} candidate`);
+      setAliasError(err.message || `Failed to ${action.toLowerCase()} candidate`);
     }
   };
 
@@ -255,6 +299,7 @@ export default function AdminPage() {
                 value={role} onChange={(e) => setRole(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
               >
+                <option value="user">User</option>
                 <option value="analyst">Analyst</option>
                 <option value="engineer">Engineer</option>
                 <option value="admin">Admin</option>
@@ -350,9 +395,23 @@ export default function AdminPage() {
                     <td className="py-3 font-semibold text-slate-200">{u.username}</td>
                     <td className="py-3">{u.email}</td>
                     <td className="py-3">
-                      <span className="text-[10px] bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded font-bold uppercase">
-                        {u.role}
-                      </span>
+                      {u.id === currentUser?.id ? (
+                        <span className="text-[10px] bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded font-bold uppercase">
+                          {u.role} (You)
+                        </span>
+                      ) : (
+                        <select
+                          aria-label={`Role for ${u.username}`}
+                          value={u.role}
+                          onChange={(e) => handleRoleChange(u.id, e.target.value)}
+                          className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[10px] font-bold uppercase text-blue-400 focus:outline-none focus:border-blue-500"
+                        >
+                          <option value="user">user</option>
+                          <option value="analyst">analyst</option>
+                          <option value="engineer">engineer</option>
+                          <option value="admin">admin</option>
+                        </select>
+                      )}
                     </td>
                     <td className="py-3">
                       {u.is_active ? (
@@ -361,7 +420,7 @@ export default function AdminPage() {
                         <span className="text-[10px] bg-red-500/10 text-red-400 border border-red-500/20 px-2 py-0.5 rounded font-bold uppercase">Inactive</span>
                       )}
                     </td>
-                    <td className="py-3 text-slate-400">{new Date(u.created_at).toLocaleDateString()}</td>
+                    <td className="py-3 text-slate-400">{u.created_at ? new Date(u.created_at).toLocaleDateString() : '—'}</td>
                   </tr>
                 ))}
               </tbody>

@@ -31,8 +31,12 @@ ENV/
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.db.backup*
+*.sqlite
 *.sqlite3
+*.sqlite-shm
+*.sqlite-wal
 
 # ── Node.js / Frontend ──────────────────────────────────────
 node_modules/
@@ -54,25 +58,11 @@ desktop.ini
 
 # ── Logs & Temporary Files ───────────────────────────────────
 *.log
+*.tmp
+*.temp
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
-# Environment and secrets
-.env
-.env.*
-!.env.example
-
-# Python
-__pycache__/
-*.py[cod]
-*.pyo
-venv/
-.venv/
-
-# Database
-*.db
-*.sqlite
-*.sqlite3
 
 # Backups
 *_backup_*/
@@ -82,7 +72,3 @@ venv/
 # Uploaded files
 backend/uploads/
 backend/uploads_backup_*/
-
-# Temporary files
-*.log
-.DS_Store

@@ -4,6 +4,7 @@ from sqlalchemy.orm import selectinload
 from typing import List, Dict, Any
 
 from app.models.models import Part, PartManufacturer, ReplacementCandidate, ComplianceInfo, LifecycleInfo
+from app.services.compliance_policy import resolve_compliance_record
 from rapidfuzz import fuzz, process as rf_process
 
 async def find_replacement_candidates(
@@ -44,15 +45,18 @@ async def find_replacement_candidates(
     potentials = potential_result.scalars().all()
 
     for p in potentials:
-        # Check RoHS compliance (replacement must be compliant)
-        is_compliant = False
-        if p.compliance_info and p.compliance_info.rohs_status.upper() == "COMPLIANT":
-            is_compliant = True
+        # Check verified RoHS compliance (evidenceless defaults cannot qualify)
+        comp_resolved = resolve_compliance_record(p.compliance_info)
+        is_compliant = comp_resolved["effective_rohs_status"].upper() == "COMPLIANT" and comp_resolved["is_verified"]
 
-        # Check Lifecycle (avoid NRND/Obsolete alternatives)
-        is_active = True
-        if p.lifecycle_info and p.lifecycle_info.lifecycle_status.upper() in ["OBSOLETE", "NRND", "DEPRECATED"]:
-            is_active = False
+        # Check verified Lifecycle (missing/unknown lifecycle NEVER assumed Active)
+        lc_status = ((p.lifecycle_info.lifecycle_status if p.lifecycle_info else None) or "").strip().upper()
+        lc_provider = ((p.lifecycle_info.provider if p.lifecycle_info else None) or "").strip().lower()
+        is_active = (
+            p.lifecycle_info is not None
+            and lc_status == "ACTIVE"
+            and lc_provider in {"digikey", "nexar"}
+        )
 
         if is_compliant and is_active:
             # Calculate descriptive similarity as recommendation score

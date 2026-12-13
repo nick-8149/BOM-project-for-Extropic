@@ -5,7 +5,7 @@ from typing import List
 
 from app.database import get_db
 from app.models.models import PartNumberAlias, User, AuditLog, AliasReviewCandidate
-from app.api.v1.deps import get_current_user
+from app.api.v1.deps import get_current_active_admin, get_current_user
 from app.schemas.alias import AliasCreate, AliasResponse, AliasReviewCandidateResponse, AliasCandidateConvert
 
 router = APIRouter()
@@ -99,7 +99,7 @@ async def create_alias(alias_in: AliasCreate, db: AsyncSession = Depends(get_db)
     return db_alias
 
 @router.put("/{alias_id}", response_model=AliasResponse)
-async def update_alias_status(alias_id: str, verification_status: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def update_alias_status(alias_id: str, verification_status: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_active_admin)):
     if verification_status not in VALID_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -145,7 +145,7 @@ async def list_alias_candidates(db: AsyncSession = Depends(get_db), current_user
     return result.scalars().all()
 
 @router.post("/candidates/{candidate_id}/convert", response_model=AliasResponse)
-async def convert_candidate(candidate_id: str, payload: AliasCandidateConvert, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
+async def convert_candidate(candidate_id: str, payload: AliasCandidateConvert, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_active_admin)):
     result = await db.execute(select(AliasReviewCandidate).where(AliasReviewCandidate.id == candidate_id))
     candidate = result.scalars().first()
     if not candidate:

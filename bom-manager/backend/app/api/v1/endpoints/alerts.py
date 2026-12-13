@@ -2,23 +2,40 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 from app.database import get_db
-from app.models.models import Alert, AlertStatus, AlertType, AlertSeverity, User, AuditLog
-from app.api.v1.deps import get_current_user, get_current_active_admin
+from app.models.models import Alert, AlertStatus, AlertType, AlertSeverity, BOM, User, AuditLog
+from app.api.v1.deps import get_authorized_bom, get_current_user, get_current_active_admin
 from app.services.alert_engine import AlertEngine
-import json
 
 router = APIRouter()
+
+
+async def _get_authorized_alert(alert_id: str, current_user: User, db: AsyncSession) -> Alert:
+    result = await db.execute(select(Alert).where(Alert.id == alert_id))
+    alert = result.scalars().first()
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    if alert.bom_id and current_user.role != "admin":
+        await get_authorized_bom(alert.bom_id, current_user, db)
+    return alert
+
+
+def _apply_alert_ownership_filter(query, current_user: User):
+    if current_user.role == "admin":
+        return query
+    owned_bom_ids = select(BOM.id).where(BOM.uploaded_by == current_user.id)
+    return query.where(or_(Alert.bom_id.is_(None), Alert.bom_id.in_(owned_bom_ids)))
+
 
 @router.post("/run")
 async def run_alert_engine(
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_active_admin),
 ):
     """
-    Manually triggers the Alert Engine to re-evaluate all rules.
+    Administrator-only endpoint to trigger the Alert Engine across catalog & compliance rules.
     """
     engine = AlertEngine(db)
     result = await engine.run_all_evaluations()
@@ -48,14 +65,10 @@ async def get_alerts(
     current_user: User = Depends(get_current_user)
 ):
     """
-    Retrieves alerts with optional filtering.
+    Retrieves alerts visible to the current user (global catalog alerts + owned BOM alerts; admin sees all).
     """
-    query = select(Alert).order_by(
-        # Custom ordering to float CRITICAL to the top, then HIGH, then order by date
-        # In SQLite, we can just order by severity DESC since C, H, W, I works out mostly, 
-        # actually alphabetical is C, H, I, W. Let's just order by date for now, and filter on frontend.
-        Alert.created_at.desc()
-    )
+    query = select(Alert).order_by(Alert.created_at.desc())
+    query = _apply_alert_ownership_filter(query, current_user)
     
     if status:
         query = query.where(Alert.status == status)
@@ -76,8 +89,6 @@ async def get_alerts(
     result = await db.execute(query)
     alerts = result.scalars().all()
     
-    # Let's return them manually serialized since we don't have a Pydantic schema file for alerts yet
-    # Or we can just return the SQLAlchemy objects directly since FastAPI handles basic serialization if they are dicts
     return [
         {
             "id": a.id,
@@ -104,12 +115,13 @@ async def get_unread_count(
     current_user: User = Depends(get_current_user)
 ):
     """
-    Gets the count of unread, active alerts.
+    Gets the count of unread, active alerts visible to the current user.
     """
     query = select(func.count(Alert.id)).where(
         Alert.is_read == False,
         Alert.status.in_([AlertStatus.ACTIVE, AlertStatus.ACKNOWLEDGED])
     )
+    query = _apply_alert_ownership_filter(query, current_user)
     result = await db.execute(query)
     count = result.scalar() or 0
     return {"unread_count": count}
@@ -120,11 +132,7 @@ async def mark_read(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    result = await db.execute(select(Alert).where(Alert.id == alert_id))
-    alert = result.scalars().first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
-    
+    alert = await _get_authorized_alert(alert_id, current_user, db)
     alert.is_read = True
     await db.commit()
     return {"status": "success"}
@@ -135,10 +143,7 @@ async def acknowledge_alert(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    result = await db.execute(select(Alert).where(Alert.id == alert_id))
-    alert = result.scalars().first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    alert = await _get_authorized_alert(alert_id, current_user, db)
     
     alert.status = AlertStatus.ACKNOWLEDGED
     alert.is_read = True
@@ -156,10 +161,7 @@ async def resolve_alert(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    result = await db.execute(select(Alert).where(Alert.id == alert_id))
-    alert = result.scalars().first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    alert = await _get_authorized_alert(alert_id, current_user, db)
     
     from datetime import datetime
     alert.status = AlertStatus.RESOLVED
@@ -179,10 +181,7 @@ async def dismiss_alert(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    result = await db.execute(select(Alert).where(Alert.id == alert_id))
-    alert = result.scalars().first()
-    if not alert:
-        raise HTTPException(status_code=404, detail="Alert not found")
+    alert = await _get_authorized_alert(alert_id, current_user, db)
     
     alert.status = AlertStatus.DISMISSED
     alert.is_read = True

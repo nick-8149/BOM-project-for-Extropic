@@ -3,6 +3,18 @@ import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from typing import List, Dict, Any
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_spreadsheet_cell(val: Any) -> Any:
+    """Prevent CSV/Excel formula injection in string cell values."""
+    if val is None or isinstance(val, (int, float, bool)):
+        return val
+    text = str(val)
+    if text.startswith(_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
 def create_excel_report(
     title: str,
     headers: List[str],
@@ -36,7 +48,7 @@ def create_excel_report(
     double_bottom_border = Border(bottom=Side(border_style="double", color="334155"), top=thin_border_side)
 
     # 1. Report Title Block
-    ws.cell(row=1, column=1, value=title).font = title_font
+    ws.cell(row=1, column=1, value=sanitize_spreadsheet_cell(title)).font = title_font
     ws.row_dimensions[1].height = 30
     
     current_row = 3
@@ -48,8 +60,8 @@ def create_excel_report(
         current_row += 1
         
         for k, v in summary_data.items():
-            cell_k = ws.cell(row=current_row, column=1, value=k)
-            cell_v = ws.cell(row=current_row, column=2, value=v)
+            cell_k = ws.cell(row=current_row, column=1, value=sanitize_spreadsheet_cell(k))
+            cell_v = ws.cell(row=current_row, column=2, value=sanitize_spreadsheet_cell(v))
             
             cell_k.font = bold_data_font
             cell_k.fill = summary_fill
@@ -65,7 +77,7 @@ def create_excel_report(
     # 3. Add Table Headers
     ws.row_dimensions[current_row].height = 25
     for col_idx, header in enumerate(headers, 1):
-        cell = ws.cell(row=current_row, column=col_idx, value=header)
+        cell = ws.cell(row=current_row, column=col_idx, value=sanitize_spreadsheet_cell(header))
         cell.font = header_font
         cell.fill = header_fill
         cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -77,7 +89,7 @@ def create_excel_report(
     for r_idx, row in enumerate(rows):
         ws.row_dimensions[current_row].height = 20
         for col_idx, val in enumerate(row, 1):
-            cell = ws.cell(row=current_row, column=col_idx, value=val)
+            cell = ws.cell(row=current_row, column=col_idx, value=sanitize_spreadsheet_cell(val))
             cell.font = data_font
             cell.border = thin_border
             

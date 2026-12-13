@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from app.api.v1.endpoints import auth, parts, manufacturers, suppliers, bom, risk, reports, pcn, dashboard, ai_replacements, alerts, part_mappings, identity_resolution, lifecycle, aliases
+from app.api.v1.endpoints import auth, parts, manufacturers, suppliers, bom, risk, reports, pcn, dashboard, ai_replacements, alerts, part_mappings, identity_resolution, lifecycle, aliases, product_info
 
 api_router = APIRouter()
 api_router.include_router(auth.router, prefix="/auth", tags=["authentication"])
@@ -7,6 +7,7 @@ api_router.include_router(parts.router, prefix="/parts", tags=["parts"])
 api_router.include_router(part_mappings.router, prefix="/part-mappings", tags=["part-mappings"])
 api_router.include_router(identity_resolution.router, prefix="/identity-resolution", tags=["identity-resolution"])
 api_router.include_router(lifecycle.router, prefix="/lifecycle", tags=["lifecycle"])
+api_router.include_router(product_info.router, prefix="/product-info", tags=["product-info"])
 api_router.include_router(aliases.router, prefix="/aliases", tags=["aliases"])
 api_router.include_router(manufacturers.router, prefix="/manufacturers", tags=["manufacturers"])
 api_router.include_router(suppliers.router, prefix="/suppliers", tags=["suppliers"])

@@ -8,12 +8,30 @@ from datetime import datetime, date
 
 from app.database import get_db
 from app.models.models import (
-    BOM, BOMItem, Part, PartManufacturer, PartSupplier, Supplier, 
+    BOM, BOMItem, Part, PartManufacturer, PartNumberMapping, PartSupplier, Supplier,
     LifecycleInfo, ComplianceInfo, RiskAssessment, PCN, ReplacementCandidate
 )
 from app.models.lifecycle import PartIdentityLifecycle
 from app.config import settings
 from app.api.v1.deps import get_current_user
+from app.services.compliance_policy import resolve_compliance_record
+from app.services.identity.resolver import (
+    IdentityResolver,
+    load_mfr_identity_candidates,
+    pil_matches_identity,
+)
+from app.services.lifecycle.registry import provider_registry
+from app.services.lifecycle.trust_policy import (
+    FreshnessStatus,
+    ensure_utc_datetime,
+    evaluate_lifecycle_freshness,
+    get_cache_policy_summary,
+    get_provider_display_name,
+    get_provider_metrics_and_quota,
+    is_live_production_provider,
+    is_verified_lifecycle_record,
+    normalize_provider_name,
+)
 
 router = APIRouter()
 
@@ -43,51 +61,45 @@ async def get_dashboard_overview(
     parts = parts_res.scalars().all()
     total_components = len(parts)
 
-    # 2.5 Fetch verified PartIdentityLifecycle records
+    # 2.5 Fetch verified PartIdentityLifecycle records (trusted real providers: Nexar, DigiKey)
+    cache_ttl_days = getattr(settings, "LIFECYCLE_CACHE_TTL_DAYS", None)
     pil_res = await db.execute(select(PartIdentityLifecycle))
     all_pil = pil_res.scalars().all()
-    verified_nexar_pil = [p for p in all_pil if p.provider == "nexar" and p.verification_status == "VERIFIED" and p.lookup_status == "SUCCESS"]
-    pil_by_ipn = {p.internal_part_number: p for p in verified_nexar_pil}
-
-    # 3. Calculate lifecycle distribution
-    lifecycle_distribution = {
-        "Active": 0,
-        "NRND": 0,
-        "Obsolete": 0,
-        "Deprecated": 0,
-        "Unknown": 0
+    verified_all_pil = [
+        p for p in all_pil if is_verified_lifecycle_record(p, ttl_days=cache_ttl_days, allow_stale=True)
+    ]
+    verified_eval_by_ipn = {
+        p.internal_part_number: evaluate_lifecycle_freshness(p, ttl_days=cache_ttl_days)
+        for p in verified_all_pil
     }
-    obsolete_count = 0
-    for p in parts:
-        status = "Unknown"
-        if p.lifecycle_info and p.lifecycle_info.lifecycle_status:
-            status = p.lifecycle_info.lifecycle_status.title()
-            if status == "Obsolete":
-                obsolete_count += 1
-        if status in lifecycle_distribution:
-            lifecycle_distribution[status] += 1
-        else:
-            lifecycle_distribution["Unknown"] += 1
-
-    # 4. Calculate compliance overview
-    compliance_overview = {
-        "compliant": 0,
-        "non_compliant": 0,
-        "unknown": 0
+    freshness_summary = {
+        "fresh": 0,
+        "stale": 0,
+        "historical": 0,
+        "expired": 0,
+        "unknown": 0,
     }
-    compliance_issues_count = 0
-    for p in parts:
-        status = "unknown"
-        if p.compliance_info and p.compliance_info.rohs_status:
-            rohs = p.compliance_info.rohs_status.lower()
-            if "non-compliant" in rohs:
-                status = "non_compliant"
-                compliance_issues_count += 1
-            elif "compliant" in rohs:
-                status = "compliant"
-        compliance_overview[status] += 1
+    for p in all_pil:
+        if p.internal_part_number in verified_eval_by_ipn:
+            st = verified_eval_by_ipn[p.internal_part_number].freshness_status.value.lower()
+            freshness_summary[st] = freshness_summary.get(st, 0) + 1
+        elif normalize_provider_name(p.provider) == "digikey" and p.lookup_status == "SUCCESS":
+            ev = evaluate_lifecycle_freshness(p, ttl_days=cache_ttl_days)
+            st = ev.freshness_status.value.lower()
+            freshness_summary[st] = freshness_summary.get(st, 0) + 1
+            verified_eval_by_ipn[p.internal_part_number] = ev
 
-    # 5. Fetch user's BOM items for matching stats and risk assessments
+    verified_real_pil = [
+        p for p in verified_all_pil
+        if not verified_eval_by_ipn[p.internal_part_number].retention_expired
+    ]
+    verified_nexar_pil = [p for p in verified_real_pil if normalize_provider_name(p.provider) == "nexar"]
+    verified_digikey_pil = [p for p in verified_real_pil if normalize_provider_name(p.provider) == "digikey"]
+    failed_pil_count = sum(1 for p in all_pil if p.lookup_status == "FAILED")
+    blocked_pil_count = sum(1 for p in all_pil if p.lookup_status == "BLOCKED")
+    pil_by_ipn = {p.internal_part_number: p for p in all_pil}
+
+    # 3. Fetch user's BOM items first so dashboard reflects real BOM scope
     user_bom_ids = [b.id for b in boms]
     matched_components = 0
     match_quality = {
@@ -103,6 +115,27 @@ async def get_dashboard_overview(
         "Critical": 0
     }
 
+    lifecycle_distribution = {
+        "Active": 0,
+        "NRND": 0,
+        "Obsolete": 0,
+        "Deprecated": 0,
+        "Unknown": 0
+    }
+    compliance_overview = {
+        "compliant": 0,
+        "non_compliant": 0,
+        "unknown": 0,
+        "not_applicable": 0,
+    }
+    obsolete_count = 0
+    compliance_issues_count = 0
+    verified_manufacturer_identities = 0
+    unresolved_identities = 0
+    verified_lifecycle_coverage = 0
+    unique_pn_set = set()
+    session_sync_items: List[Dict[str, Any]] = []
+
     all_bom_items = []
     if user_bom_ids:
         items_res = await db.execute(
@@ -111,37 +144,150 @@ async def get_dashboard_overview(
                 selectinload(BOMItem.risk_assessment),
                 selectinload(BOMItem.matched_part).selectinload(Part.lifecycle_info),
                 selectinload(BOMItem.matched_part).selectinload(Part.compliance_info),
+                selectinload(BOMItem.matched_part).selectinload(Part.suppliers).selectinload(PartSupplier.supplier),
                 selectinload(BOMItem.bom)
             )
             .where(BOMItem.bom_id.in_(user_bom_ids))
         )
         all_bom_items = items_res.scalars().all()
 
+        mappings_res = await db.execute(
+            select(PartNumberMapping).options(selectinload(PartNumberMapping.manufacturer))
+        )
+        preloaded_mappings = {m.internal_part_number: m for m in mappings_res.scalars().all()}
+        verified_mfr_map = await load_mfr_identity_candidates(db, verified_only=True)
+
         for item in all_bom_items:
-            status = item.validation_status or "Unmatched"
-            if status == "Matched":
+            pn_clean = (item.original_part_number or "").strip()
+            if pn_clean:
+                unique_pn_set.add(pn_clean.upper())
+
+            v_status = item.validation_status or "Unmatched"
+            if v_status == "Matched":
                 match_quality["matched"] += 1
                 matched_components += 1
-            elif status == "Unmatched":
+            elif v_status == "Unmatched":
                 match_quality["unmatched"] += 1
             else:
                 match_quality["review"] += 1
 
+            # Identity Verification Coverage (strictly separated from catalog matching)
+            ident = await IdentityResolver.resolve(
+                pn_clean,
+                (item.original_manufacturer or "").strip(),
+                db,
+                preloaded_mappings=preloaded_mappings,
+                preloaded_mfr_identities=verified_mfr_map,
+                raw_description=(item.original_description or "").strip(),
+            )
+            if IdentityResolver.can_lookup_lifecycle(ident) or len(ident.verified_identities) > 0:
+                verified_manufacturer_identities += 1
+            else:
+                unresolved_identities += 1
+
+            # Verified Lifecycle Distribution (never assume missing/seed/expired is Active; isolate by OEM)
+            pil = pil_by_ipn.get(item.original_part_number)
+            if pil and not pil_matches_identity(pil, ident):
+                pil = None
+            pil_ev = verified_eval_by_ipn.get(item.original_part_number) if pil else None
+            sync_lc_status = "Unknown"
+            sync_lc_provider = None
+            sync_lc_usable = False
+            if pil and pil_ev and pil_ev.risk_evidence_usable and pil.lifecycle_status:
+                verified_lifecycle_coverage += 1
+                sync_lc_usable = True
+                sync_lc_provider = normalize_provider_name(pil.provider)
+                lc_title = pil.lifecycle_status.strip().upper()
+                if lc_title == "ACTIVE":
+                    lifecycle_distribution["Active"] += 1
+                    sync_lc_status = "Active"
+                elif lc_title == "NRND":
+                    lifecycle_distribution["NRND"] += 1
+                    sync_lc_status = "NRND"
+                elif lc_title == "OBSOLETE":
+                    lifecycle_distribution["Obsolete"] += 1
+                    obsolete_count += 1
+                    sync_lc_status = "Obsolete"
+                elif lc_title in {"DEPRECATED", "EOL"}:
+                    lifecycle_distribution["Deprecated"] += 1
+                    sync_lc_status = "Deprecated"
+                else:
+                    lifecycle_distribution["Unknown"] += 1
+                    sync_lc_status = "Unknown"
+            else:
+                lifecycle_distribution["Unknown"] += 1
+
+            # Verified Compliance Distribution (evidenceless default entries stay Unknown)
+            comp_resolved = resolve_compliance_record(
+                item.matched_part.compliance_info if item.matched_part else None
+            )
+            eff_rohs = comp_resolved["effective_rohs_status"].upper()
+            if eff_rohs == "NON-COMPLIANT":
+                compliance_overview["non_compliant"] += 1
+                compliance_issues_count += 1
+            elif eff_rohs == "COMPLIANT":
+                compliance_overview["compliant"] += 1
+            elif eff_rohs == "NOT APPLICABLE":
+                compliance_overview["not_applicable"] += 1
+            else:
+                compliance_overview["unknown"] += 1
+
             # Risk Assessment distribution
+            sync_risk_level = "Medium"
+            sync_high_risk = False
             if item.risk_assessment:
                 score = item.risk_assessment.overall_risk_score or 0.0
                 if score >= 85.0:
                     risk_distribution["Critical"] += 1
                     high_risk_components_count += 1
+                    sync_risk_level = "Critical"
+                    sync_high_risk = True
                 elif score >= 70.0:
                     risk_distribution["High"] += 1
                     high_risk_components_count += 1
+                    sync_risk_level = "High"
+                    sync_high_risk = True
                 elif score >= 40.0:
                     risk_distribution["Medium"] += 1
+                    sync_risk_level = "Medium"
                 else:
                     risk_distribution["Low"] += 1
+                    sync_risk_level = "Low"
             else:
-                risk_distribution["Low"] += 1
+                risk_distribution["Medium"] += 1
+
+            session_sync_items.append({
+                "bom_item_id": item.id,
+                "part_number": pn_clean,
+                "resolved_mpn": ident.manufacturer_part_number,
+                "canonical_manufacturer": ident.manufacturer_canonical,
+                "effective_lifecycle_status": sync_lc_status,
+                "lifecycle_usable": sync_lc_usable,
+                "lifecycle_provider": sync_lc_provider,
+                "freshness_status": pil_ev.freshness_status.value if pil_ev else "UNKNOWN",
+                "rohs_status": eff_rohs,
+                "risk_level": sync_risk_level,
+                "high_risk": sync_high_risk,
+            })
+    else:
+        # Fallback to catalog metrics only when user has uploaded 0 BOMs
+        for p in parts:
+            lifecycle_distribution["Unknown"] += 1
+            comp_resolved = resolve_compliance_record(p.compliance_info)
+            eff_rohs = comp_resolved["effective_rohs_status"].upper()
+            if eff_rohs == "NON-COMPLIANT":
+                compliance_overview["non_compliant"] += 1
+                compliance_issues_count += 1
+            elif eff_rohs == "COMPLIANT":
+                compliance_overview["compliant"] += 1
+            elif eff_rohs == "NOT APPLICABLE":
+                compliance_overview["not_applicable"] += 1
+            else:
+                compliance_overview["unknown"] += 1
+
+    total_bom_items = len(all_bom_items)
+    unique_components_count = len(unique_pn_set)
+    effective_total_components = total_bom_items if total_bom_items > 0 else total_components
 
     # 6. EOL Timeline
     eol_list = []
@@ -177,28 +323,43 @@ async def get_dashboard_overview(
         issue = None
         priority = "Low"
 
-        # Determine issue, priority, and lifecycle with provenance
+        # Determine issue, priority, and lifecycle with provenance & freshness
         pil = pil_by_ipn.get(item.original_part_number)
-        if pil:
+        pil_ev = verified_eval_by_ipn.get(item.original_part_number)
+        item_freshness = pil_ev.freshness_status.value if pil_ev else FreshnessStatus.UNKNOWN.value
+        item_refresh_required = pil_ev.refresh_required if pil_ev else True
+        item_retrieved_at = ensure_utc_datetime(pil.retrieved_at).isoformat() if (pil and pil.retrieved_at) else None
+
+        if pil and pil_ev and pil_ev.risk_evidence_usable:
             item_lifecycle = pil.lifecycle_status or "Unknown"
-            item_provenance = "nexar"
+            item_provenance = normalize_provider_name(pil.provider) or "unknown"
             is_obsolete = bool(pil.is_obsolete or (pil.lifecycle_status and pil.lifecycle_status.upper() == "OBSOLETE"))
+        elif pil and pil_ev and pil_ev.retention_expired:
+            item_lifecycle = "Unavailable (Expired)"
+            item_provenance = normalize_provider_name(pil.provider) or "unknown"
+            is_obsolete = False
         elif item.matched_part and item.matched_part.lifecycle_info:
             item_lifecycle = item.matched_part.lifecycle_info.lifecycle_status or "Unknown"
             item_provenance = item.matched_part.lifecycle_info.provider or "unresolved"
             is_obsolete = bool(item_lifecycle and item_lifecycle.upper() == "OBSOLETE")
         else:
             item_lifecycle = "Unknown"
-            item_provenance = "unknown"
+            item_provenance = normalize_provider_name(pil.provider) if (pil and pil.provider) else "unknown"
             is_obsolete = False
 
         if is_obsolete:
             issue = "Obsolete Part"
             priority = "Critical"
+        elif pil_ev and pil_ev.retention_expired:
+            issue = "Lifecycle Cache Expired (Refresh Required)"
+            priority = "High"
         elif item.matched_part and item.matched_part.lifecycle_info and item.matched_part.lifecycle_info.years_to_eol is not None and item.matched_part.lifecycle_info.years_to_eol <= 1.0:
             issue = "EOL Approaching"
             priority = "High"
-        elif item.matched_part and item.matched_part.compliance_info and "non-compliant" in item.matched_part.compliance_info.rohs_status.lower():
+        elif (
+            item.matched_part
+            and resolve_compliance_record(item.matched_part.compliance_info)["effective_rohs_status"] == "Non-Compliant"
+        ):
             issue = "Compliance Issue"
             priority = "High"
         elif item.confidence_score < 70.0:
@@ -222,36 +383,59 @@ async def get_dashboard_overview(
                 "priority": priority,
                 "lifecycle": item_lifecycle,
                 "provenance": item_provenance,
+                "freshness_status": item_freshness,
+                "refresh_required": item_refresh_required,
+                "retrieved_at": item_retrieved_at,
+                "is_cached": bool(pil and pil.lookup_status == "SUCCESS"),
                 "bom_id": item.bom_id,
                 "bom_name": item.bom.name
             })
     
     attention_list.sort(key=lambda x: (-x["risk_score"] if x["risk_score"] else 0.0, x["priority"] == "Critical", x["priority"] == "High"))
 
-    # 8. Supplier sourcing risk (Single vs multi sourcing)
+    # 8. Supplier sourcing risk (BOM-scoped when BOM items exist)
     supplier_risk = {
         "multi_source": 0,
         "limited_source": 0,
         "single_source": 0,
         "single_source_parts": []
     }
-    for p in parts:
-        approved_suppliers = [ps for ps in p.suppliers if ps.is_approved]
-        count = len(approved_suppliers)
-        if count >= 3:
-            supplier_risk["multi_source"] += 1
-        elif count == 2:
-            supplier_risk["limited_source"] += 1
-        elif count == 1:
-            supplier_risk["single_source"] += 1
-            supplier_risk["single_source_parts"].append({
-                "id": p.id,
-                "part_number": p.part_number,
-                "supplier_name": approved_suppliers[0].supplier.name,
-                "supplier_part_number": approved_suppliers[0].supplier_part_number
-            })
-        else:
-            supplier_risk["single_source"] += 1 # 0 suppliers is also a risk
+    if all_bom_items:
+        for item in all_bom_items:
+            p = item.matched_part
+            approved_suppliers = [ps for ps in (p.suppliers if p else []) if ps.is_approved]
+            count = len(approved_suppliers)
+            if count >= 3:
+                supplier_risk["multi_source"] += 1
+            elif count == 2:
+                supplier_risk["limited_source"] += 1
+            else:
+                supplier_risk["single_source"] += 1
+                if count == 1 and p:
+                    supplier_risk["single_source_parts"].append({
+                        "id": p.id,
+                        "part_number": p.part_number,
+                        "supplier_name": approved_suppliers[0].supplier.name,
+                        "supplier_part_number": approved_suppliers[0].supplier_part_number,
+                    })
+    else:
+        for p in parts:
+            approved_suppliers = [ps for ps in p.suppliers if ps.is_approved]
+            count = len(approved_suppliers)
+            if count >= 3:
+                supplier_risk["multi_source"] += 1
+            elif count == 2:
+                supplier_risk["limited_source"] += 1
+            elif count == 1:
+                supplier_risk["single_source"] += 1
+                supplier_risk["single_source_parts"].append({
+                    "id": p.id,
+                    "part_number": p.part_number,
+                    "supplier_name": approved_suppliers[0].supplier.name,
+                    "supplier_part_number": approved_suppliers[0].supplier_part_number
+                })
+            else:
+                supplier_risk["single_source"] += 1 # 0 suppliers is also a risk
 
     # 9. Replacement opportunities
     rep_res = await db.execute(
@@ -296,23 +480,16 @@ async def get_dashboard_overview(
             "description": p.description
         })
 
-    # 11. Recent BOM activity
+    # 11. Recent BOM activity (computed from already-loaded BOM items to avoid N+1 SQL queries)
+    scores_by_bom: Dict[str, List[float]] = {}
+    for item in all_bom_items:
+        if item.risk_assessment is not None:
+            scores_by_bom.setdefault(str(item.bom_id), []).append(item.risk_assessment.overall_risk_score)
+
     recent_boms_list = []
     for b in boms[:5]:
-        # Compute dynamic match rate
         match_rate = (b.matched_items / b.total_items * 100) if b.total_items > 0 else 0.0
-        
-        # Calculate overall BOM risk score by averaging BOM item risk scores
-        bom_items_res = await db.execute(select(BOMItem).where(BOMItem.bom_id == b.id))
-        bom_items = bom_items_res.scalars().all()
-        
-        item_scores = []
-        for item in bom_items:
-            item_risk_res = await db.execute(select(RiskAssessment).where(RiskAssessment.bom_item_id == item.id))
-            item_risk = item_risk_res.scalars().first()
-            if item_risk:
-                item_scores.append(item_risk.overall_risk_score)
-        
+        item_scores = scores_by_bom.get(str(b.id), [])
         avg_risk = round(sum(item_scores) / len(item_scores), 2) if item_scores else 0.0
 
         recent_boms_list.append({
@@ -325,20 +502,66 @@ async def get_dashboard_overview(
             "status": b.status
         })
 
+    # Scope provenance counts to user's BOM IPNs when uploaded BOMs exist (do not mix global admin tables)
+    user_ipns = {(i.original_part_number or "").strip() for i in all_bom_items if (i.original_part_number or "").strip()}
+    scoped_all_pil = [p for p in all_pil if p.internal_part_number in user_ipns] if all_bom_items else all_pil
+    scoped_verified_real = [p for p in verified_real_pil if p.internal_part_number in user_ipns] if all_bom_items else verified_real_pil
+    scoped_verified_nexar = [p for p in verified_nexar_pil if p.internal_part_number in user_ipns] if all_bom_items else verified_nexar_pil
+    scoped_verified_digikey = [p for p in verified_digikey_pil if p.internal_part_number in user_ipns] if all_bom_items else verified_digikey_pil
+    scoped_failed = sum(1 for p in scoped_all_pil if p.lookup_status == "FAILED")
+    scoped_blocked = sum(1 for p in scoped_all_pil if p.lookup_status == "BLOCKED")
+    scoped_freshness = {"fresh": 0, "stale": 0, "historical": 0, "expired": 0, "unknown": 0}
+    for p in scoped_all_pil:
+        ev_s = verified_eval_by_ipn.get(p.internal_part_number)
+        if ev_s:
+            st = ev_s.freshness_status.value.lower()
+            scoped_freshness[st] = scoped_freshness.get(st, 0) + 1
+
+    active_norm = normalize_provider_name(settings.LIFECYCLE_PROVIDER)
+    instantiated_provider = (
+        provider_registry.get_provider(active_norm)
+        if active_norm in provider_registry.list_providers()
+        else None
+    )
+    telemetry = get_provider_metrics_and_quota(instantiated_provider)
+
     return {
         "summary": {
-            "total_components": total_components,
+            "total_components": effective_total_components,
+            "total_bom_items": total_bom_items,
+            "unique_components": unique_components_count,
+            "catalog_parts_count": total_components,
             "matched_components": matched_components,
+            "catalog_matches": match_quality["matched"],
+            "unmatched_components": match_quality["unmatched"],
+            "verified_manufacturer_identities": verified_manufacturer_identities,
+            "unresolved_identities": unresolved_identities,
+            "verified_lifecycle_coverage": verified_lifecycle_coverage,
+            "verified_lifecycle_pct": round((verified_lifecycle_coverage / total_bom_items) * 100, 1) if total_bom_items > 0 else 0.0,
             "high_risk_components": high_risk_components_count,
             "obsolete_components": obsolete_count,
             "compliance_issues": compliance_issues_count,
+            "unverified_compliance_count": compliance_overview["unknown"],
             "total_boms": total_boms
         },
         "provenance": {
-            "verified_nexar_records": len(verified_nexar_pil),
+            "verified_real_records": len(scoped_verified_real),
+            "verified_nexar_records": len(scoped_verified_nexar),
+            "verified_digikey_records": len(scoped_verified_digikey),
+            "failed_lookup_records": scoped_failed,
+            "blocked_lookup_records": scoped_blocked,
             "demo_catalog_records": sum(1 for p in parts if p.lifecycle_info and p.lifecycle_info.lifecycle_status),
             "active_provider": settings.LIFECYCLE_PROVIDER,
-            "is_nexar_active": settings.LIFECYCLE_PROVIDER.lower() == "nexar",
+            "provider_display_name": get_provider_display_name(active_norm),
+            "is_live_provider_active": is_live_production_provider(active_norm),
+            "is_nexar_active": False,
+            "is_digikey_active": active_norm == "digikey",
+            "counter_scope": telemetry["counter_scope"],
+            "provider_metrics": telemetry["metrics"],
+            "rate_limit": telemetry["rate_limit"],
+            "outbound_guard": telemetry.get("outbound_guard"),
+            "freshness_summary": scoped_freshness,
+            "cache_policy": get_cache_policy_summary(settings),
         },
         "lifecycle_distribution": lifecycle_distribution,
         "risk_distribution": risk_distribution,
@@ -349,5 +572,6 @@ async def get_dashboard_overview(
         "match_quality": match_quality,
         "supplier_risk": supplier_risk,
         "replacement_opportunities": replacements_list,
-        "recent_alerts": alerts_list
+        "recent_alerts": alerts_list,
+        "session_sync_items": session_sync_items,
     }

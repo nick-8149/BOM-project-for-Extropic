@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Integer, Float, Date, JSON
+from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Integer, Float, Date, JSON, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 import uuid
@@ -121,7 +121,7 @@ class LifecycleInfo(Base):
     years_to_eol = Column(Float, nullable=True)
 
     # ── Provenance & Traceability ────────────────────────────
-    provider = Column(String, nullable=True)           # e.g. "nexar", "siliconexpert", "seed/demo"
+    provider = Column(String, nullable=True)           # e.g. "digikey", historical "nexar", "seed/demo"
     source = Column(String, nullable=True)             # Human-readable source description
     source_url = Column(String, nullable=True)         # URL to provider part page / datasheet
     raw_status = Column(String, nullable=True)         # Exact string returned by the provider
@@ -184,7 +184,7 @@ class BOMItem(Base):
     original_manufacturer = Column(String)
     original_supplier = Column(String)
     original_description = Column(String)
-    quantity = Column(Float, default=1.0)
+    quantity = Column(Float, nullable=True, default=None)
     
     validation_status = Column(String, default="Unmatched") # Matched / Suggested Match / Unmatched / Manual Review
     confidence_score = Column(Float, default=0.0) # 0-100%
@@ -419,3 +419,42 @@ class Alert(Base):
     part = relationship("Part")
     bom = relationship("BOM")
     pcn = relationship("PCN")
+
+
+class ManufacturerIdentityCandidate(Base):
+    """
+    Phase 5A additive table storing manufacturer-specific identity verification
+    and candidate review decisions per (internal_part_number, canonical_manufacturer).
+    Allows multiple distinct approved OEM identities for one BOM PN without
+    overwriting primary part_number_mappings or altering existing unique constraints.
+    """
+    __tablename__ = "manufacturer_identity_mappings"
+    __table_args__ = (
+        UniqueConstraint("internal_part_number", "canonical_manufacturer", name="uq_mfr_ident_ipn_mfr"),
+    )
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    internal_part_number = Column(String, nullable=False, index=True)
+    canonical_manufacturer = Column(String, nullable=False, index=True)
+    raw_manufacturer = Column(String, nullable=True)
+    manufacturer_id = Column(String, ForeignKey("manufacturers.id", ondelete="SET NULL"), nullable=True)
+    manufacturer_part_number = Column(String, nullable=False)
+
+    # DRAFT | VERIFIED | REJECTED | NEEDS_COMPANY_DOCS
+    verification_status = Column(String, nullable=False, default="DRAFT")
+    # ACCEPT | REJECT | UNRESOLVED | REQUEST_COMPANY_DOCS
+    decision_action = Column(String, nullable=True)
+    # EXACT_MATCH | VERIFIED_ALIAS | CLOSE_MATCH | MULTIPLE_CANDIDATES | NO_MATCH | UNVERIFIED
+    match_classification = Column(String, nullable=True)
+    verification_evidence = Column(String, nullable=True)
+    mapping_source = Column(String, default="MULTI_OEM_REVIEW")
+
+    reviewed_by = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    verified_by = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    verified_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    manufacturer = relationship("Manufacturer")
+    verifier = relationship("User", foreign_keys=[verified_by])
+    reviewer = relationship("User", foreign_keys=[reviewed_by])

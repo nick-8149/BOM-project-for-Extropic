@@ -84,6 +84,7 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
             <option value="">All Statuses</option>
             <option value="RESOLVED">Resolved</option>
             <option value="REQUIRES_MPN_MAPPING">Needs MPN Mapping</option>
+            <option value="REQUIRES_MANUFACTURER_REVIEW">Needs Mfr Review</option>
             <option value="AMBIGUOUS">Ambiguous</option>
             <option value="MISSING_DATA">Missing Data</option>
           </select>
@@ -96,6 +97,7 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
             <option value="">All Types</option>
             <option value="MPN">MPN</option>
             <option value="IPN">IPN</option>
+            <option value="CUSTOM">Custom / Drawing</option>
           </select>
         </div>
       </div>
@@ -110,8 +112,9 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="bg-slate-950/50 border-b border-slate-800 text-xs uppercase tracking-wider text-slate-400">
-              <th className="p-4 font-semibold w-1/4">Part Number (BOM)</th>
-              <th className="p-4 font-semibold w-1/4">Manufacturer (BOM)</th>
+              <th className="p-4 font-semibold">Part Number (BOM)</th>
+              <th className="p-4 font-semibold">Description</th>
+              <th className="p-4 font-semibold">Manufacturer (BOM)</th>
               <th className="p-4 font-semibold">Classification</th>
               <th className="p-4 font-semibold">Resolution</th>
               <th className="p-4 font-semibold">Verification</th>
@@ -121,7 +124,7 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
           <tbody className="divide-y divide-slate-800/50">
             {loading && records.length === 0 ? (
               <tr>
-                <td colSpan={6} className="p-8 text-center text-slate-500">
+                <td colSpan={7} className="p-8 text-center text-slate-500">
                   <div className="flex flex-col items-center justify-center space-y-4">
                     <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
                     <div>Loading identity records...</div>
@@ -130,7 +133,7 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
               </tr>
             ) : records.length === 0 ? (
               <tr>
-                <td colSpan={6} className="p-8 text-center text-slate-500">
+                <td colSpan={7} className="p-8 text-center text-slate-500">
                   No matching records found.
                 </td>
               </tr>
@@ -139,17 +142,65 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
                 <tr key={r.id} className="hover:bg-slate-800/30 transition-colors">
                   <td className="p-4">
                     <div className="font-mono text-slate-200">{r.internal_part_number || '-'}</div>
-                    {r.manufacturer_part_number && (
+                    {(r.manufacturer_part_number || r.proposed_mpn) && (
                       <div className="text-xs text-blue-400 mt-1 flex items-center">
-                        <span className="text-slate-500 mr-1">MPN:</span> {r.manufacturer_part_number}
+                        <span className="text-slate-500 mr-1">{r.verification_status === 'VERIFIED' || r.part_classification === 'MPN' ? 'MPN:' : 'Draft MPN:'}</span>
+                        {r.manufacturer_part_number || r.proposed_mpn}
+                      </div>
+                    )}
+                    {r.suggested_mpn_clue && r.resolution_status !== 'RESOLVED' && (
+                      <div className="text-[11px] text-amber-300 mt-1 flex flex-wrap items-center gap-1">
+                        <span>Clue (Unverified):</span>
+                        <span className="font-mono font-semibold text-amber-200">{r.suggested_mpn_clue}</span>
+                        {r.clue_classification && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-700/50 text-amber-200">
+                            {r.clue_classification.replace(/_/g, ' ')}
+                          </span>
+                        )}
                       </div>
                     )}
                   </td>
-                  <td className="p-4 text-sm text-slate-300 truncate max-w-[200px]" title={r.manufacturer_raw || ''}>
-                    {r.manufacturer_raw || '-'}
+                  <td className="p-4 text-xs text-slate-300 max-w-[180px]" title={r.description || ''}>
+                    <div className="line-clamp-2">{r.description || '—'}</div>
+                  </td>
+                  <td className="p-4 text-sm text-slate-300 max-w-[220px]" title={r.manufacturer_raw || ''}>
+                    {r.manufacturers && r.manufacturers.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {r.manufacturers.map((m, i) => (
+                          <span
+                            key={i}
+                            className={`text-[11px] px-1.5 py-0.5 rounded truncate max-w-[200px] border ${
+                              m.verification_status === 'VERIFIED'
+                                ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-300'
+                                : m.verification_status === 'REJECTED'
+                                ? 'bg-rose-950/30 border-rose-800/50 text-rose-300'
+                                : 'bg-slate-950 border-slate-800'
+                            }`}
+                            title={m.ambiguity_reason || m.canonical || m.raw}
+                          >
+                            {m.raw}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-xs text-amber-300">
+                        {r.distributors && r.distributors.length > 0 ? 'No OEM (Distributor only)' : (r.manufacturer_raw || '-')}
+                      </span>
+                    )}
+                    {r.distributors && r.distributors.length > 0 && (
+                      <div className="mt-1 text-[10px] text-cyan-300">
+                        Dist: {r.distributors.join(', ')}
+                      </div>
+                    )}
                   </td>
                   <td className="p-4">
-                    <span className={`text-xs px-2 py-1 rounded font-medium ${r.part_classification === 'MPN' ? 'bg-indigo-900/40 text-indigo-400' : 'bg-fuchsia-900/40 text-fuchsia-400'}`}>
+                    <span className={`text-xs px-2 py-1 rounded font-medium ${
+                      r.part_classification === 'MPN'
+                        ? 'bg-indigo-900/40 text-indigo-400'
+                        : r.part_classification === 'CUSTOM'
+                          ? 'bg-orange-900/40 text-orange-300'
+                          : 'bg-fuchsia-900/40 text-fuchsia-400'
+                    }`}>
                       {r.part_classification}
                     </span>
                   </td>
@@ -163,13 +214,17 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
                     </span>
                   </td>
                   <td className="p-4">
-                    {r.verification_status ? (
+                    {(r.verified_manufacturer_count ?? 0) > 1 ? (
+                      <span className="text-xs px-2 py-1 rounded font-medium bg-emerald-900/40 text-emerald-300">
+                        VERIFIED ({r.verified_manufacturer_count} OEMs)
+                      </span>
+                    ) : r.verification_status || (r.verified_manufacturer_count ?? 0) === 1 ? (
                       <span className={`text-xs px-2 py-1 rounded font-medium ${
-                        r.verification_status === 'VERIFIED' ? 'bg-emerald-900/40 text-emerald-400' :
+                        (r.verification_status === 'VERIFIED' || (r.verified_manufacturer_count ?? 0) === 1) ? 'bg-emerald-900/40 text-emerald-400' :
                         r.verification_status === 'DRAFT' ? 'bg-blue-900/40 text-blue-400' :
                         'bg-slate-800 text-slate-400'
                       }`}>
-                        {r.verification_status}
+                        {r.verification_status || 'VERIFIED'}
                       </span>
                     ) : (
                       <span className="text-xs text-slate-600">-</span>
@@ -180,7 +235,11 @@ export default function IdentityReviewTable({ onMappingComplete }: Props) {
                       onClick={() => setSelectedRecord(r)}
                       className="text-sm font-medium text-blue-400 hover:text-blue-300 px-3 py-1.5 rounded hover:bg-blue-900/30 transition-colors"
                     >
-                      {r.resolution_status === 'RESOLVED' ? 'View' : 'Review'}
+                      {r.manufacturers && r.manufacturers.length > 1
+                        ? 'Review OEMs'
+                        : r.resolution_status === 'RESOLVED'
+                        ? 'View'
+                        : 'Review'}
                     </button>
                   </td>
                 </tr>

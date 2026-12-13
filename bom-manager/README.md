@@ -16,9 +16,9 @@ An enterprise-grade Bill of Materials (BOM) management, part identity resolution
    - Strict Gatekeeper (`IdentityResolver.can_lookup_lifecycle`) blocks ambiguous, unreviewed, or unverified parts from querying lifecycle providers.
 
 3. **Multi-Provider Lifecycle Architecture:**
-   - **Database-First Lookup:** Direct retrieval of persisted real provider data without network calls.
-   - **Nexar Provider Adapter:** High-accuracy component intelligence client with OAuth2 token caching and strict match evaluation.
-   - **Provider Registry:** Centralized, pluggable registry (`LifecycleProviderRegistry`) with lazy factories and explicit error handling.
+   - **Database-First Lookup:** Direct retrieval of persisted real provider data (DigiKey and historical Nexar records) without network calls.
+   - **DigiKey Provider Adapter:** Component lifecycle intelligence client backed by DigiKey Product Information V4 API with OAuth2 token caching, quota/rate-limit tracking, and strict match evaluation.
+   - **Provider Registry:** Centralized, pluggable registry (`LifecycleProviderRegistry`) with lazy factories (`digikey`, `mock`) and explicit error handling.
    - **Fallback Orchestration:** Disambiguates genuine `NO_MATCH` from provider errors (HTTP 429 rate limits, HTTP 401 auth failures, timeouts). System errors never trigger fallback.
 
 4. **Alias Review & Controlled Variants:**
@@ -66,7 +66,7 @@ flowchart TD
     D -- "Resolved" --> F{Database-First Lookup<br/>PartIdentityLifecycle}
     F -- "Found Real Data" --> G[Return Persisted Lifecycle Record]
     F -- "No DB Hit" --> H[Lifecycle Provider Registry]
-    H --> I[Primary Provider: Nexar Client / Adapter]
+    H --> I[Primary Provider: DigiKey Client / Adapter]
     I -- "Match Found" --> J[Normalize & Persist Record]
     I -- "System Error (429/401/Timeout)" --> K[Record FAILED Status (No Fallback)]
     I -- "Genuine NO_MATCH" --> L{Secondary Provider Available?}
@@ -90,7 +90,7 @@ bom-manager/
 │   │   ├── schemas/         # Pydantic request and response schemas
 │   │   ├── services/
 │   │   │   ├── identity/    # PartClassifier, ManufacturerCanonicalizer, Resolver
-│   │   │   ├── lifecycle/   # Provider ABC, NexarAdapter, MockProvider, Registry, Service
+│   │   │   ├── lifecycle/   # Provider ABC, DigiKeyAdapter, MockProvider, Registry, Service, TrustPolicy
 │   │   │   ├── ai/          # AI replacement analysis service & schemas
 │   │   │   ├── risk_engine.py       # Multi-factor risk calculation
 │   │   │   ├── replacement_engine.py # Replacement candidate matching
@@ -99,8 +99,8 @@ bom-manager/
 │   │   ├── config.py        # Central Pydantic settings
 │   │   ├── database.py      # Async SQLite session management
 │   │   └── main.py          # FastAPI application entrypoint
-│   ├── tests/               # Pytest suite (118 passing tests)
-│   ├── bom_manager.db       # Active SQLite database (21 real Nexar records)
+│   ├── tests/               # Pytest suite (offline deterministic doubles)
+│   ├── bom_manager.db       # Active SQLite database (21 preserved historical Nexar records)
 │   ├── requirements.txt     # Python backend dependencies
 │   └── seed_data.py         # Seed script for initial catalog data
 ├── frontend/
@@ -214,41 +214,74 @@ Configuration is managed via environment variables defined in `backend/.env`.
 | `FUZZY_MATCH_THRESHOLD` | Minimum score for fuzzy part match | `75` |
 | `HIGH_CONFIDENCE_THRESHOLD` | High confidence match cutoff | `90` |
 | `EOL_ALERT_THRESHOLD_YEARS` | Years to EOL to trigger alerts | `2` |
-| `NEXAR_CLIENT_ID` | Nexar API OAuth2 Client ID | Loaded from `.env` (never hardcoded) |
-| `NEXAR_CLIENT_SECRET` | Nexar API OAuth2 Client Secret | Loaded from `.env` (never hardcoded) |
-| `AI_PROVIDER` | AI provider for smart replacements | `gemini` (or openai, anthropic, ollama) |
+| `LIFECYCLE_PROVIDER` | Active lifecycle provider (`mock` or `digikey`) | `digikey` (local) / `mock` (offline dev) |
+| `DIGIKEY_PERSISTENT_STORAGE_CONFIRMED` | Legal retention gate blocking persistent DigiKey caching when `false` | `false` |
+| `DIGIKEY_PCN_ENDPOINT_CONFIRMED` | Subscription gate for DigiKey Product Change Notifications | `false` |
+| `BLOCK_EXTERNAL_APIS` | Fail-closed offline guard blocking unmocked outbound external HTTP calls | `false` (prod) / `true` (tests) |
+| `DIGIKEY_CLIENT_ID` | DigiKey API OAuth2 Client ID | Loaded from `.env` (never hardcoded) |
+| `DIGIKEY_CLIENT_SECRET` | DigiKey API OAuth2 Client Secret | Loaded from `.env` (never hardcoded) |
+| `DIGIKEY_LOCALE_SITE` | DigiKey locale site code | `IN` |
+| `DIGIKEY_LOCALE_CURRENCY` | DigiKey pricing currency code | `INR` |
+| `DIGIKEY_LOCALE_LANGUAGE` | DigiKey response language | `en` |
+| `LIFECYCLE_CACHE_TTL_DAYS` | Optional cache expiration days (`None` = retain historical/non-DigiKey) | `None` |
+| `EOL_CRITICAL_DAYS` | Alert Engine critical EOL lead threshold (days) | `90` |
+| `EOL_HIGH_DAYS` | Alert Engine high EOL lead threshold (days) | `180` |
+| `EOL_WARNING_DAYS` | Alert Engine warning EOL lead threshold (days) | `365` |
+| `RISK_CRITICAL_THRESHOLD` | Alert Engine critical BOM/part risk cutoff | `80.0` |
+| `RISK_HIGH_THRESHOLD` | Alert Engine high BOM/part risk cutoff | `60.0` |
+| `MAX_BOM_ROWS` | Maximum allowed rows per BOM upload | `5000` |
+| `AI_PROVIDER` | AI provider for smart replacements | `gemini` (or openai, ollama stubs) |
 | `AI_API_KEY` | API Key for AI service | Loaded from `.env` (never exposed to frontend) |
-| `AI_MODEL` | AI model identifier | `gemini-3.6-flash` |
+| `AI_MODEL` | AI model identifier | `gemini-2.0-flash` |
 
-### Security Invariants:
+### Security & Licensing Invariants:
 1. **Never commit `.env` or credentials** to source control. Ensure `.env`, database backups, and keys are listed in `.gitignore`.
-2. **Rotate `SECRET_KEY`** in production environments.
-3. **No credentials are sent to the frontend client**. All external API communications are performed server-side.
+2. **Rotate `SECRET_KEY`** in production (`ENVIRONMENT=production` and `DEBUG=false` fail closed if placeholder secrets or `*` CORS are configured).
+3. **No credentials are sent to the frontend client**. All external API communications execute server-side and are guarded by `BLOCK_EXTERNAL_APIS`.
+4. **Transient DigiKey Processing Mode (`DIGIKEY_PERSISTENT_STORAGE_CONFIRMED=false`):** While DigiKey persistent storage terms remain unconfirmed, DigiKey lifecycle, stock, pricing, parametric specs, and compatibility outputs stay strictly in memory/transient views and are not persisted to SQLite, Excel exports, or browser storage. Historical Nexar records (`21` rows) remain preserved read-only as `HISTORICAL — NOT RECENTLY VERIFIED`.
 
 ---
 
 ## Automated Test Suite
 
-The test suite validates identity resolution, lifecycle gatekeeping, database-first lookups, multi-provider fallback orchestration, alias reviews, and data integrity without making live external API calls:
+The test suite validates identity resolution, lifecycle gatekeeping, database-first lookups, multi-provider fallback orchestration, alias reviews, DigiKey client contracts, security/IDOR protections, AI deterministic compatibility, and data retention boundaries without making live external API calls (`BLOCK_EXTERNAL_APIS=True`):
 
 ```powershell
 cd backend
-.\venv\Scripts\python -m pytest
+.\venv\Scripts\python.exe -m pytest -v
 ```
 
-### Verified Results:
-- **Total Tests:** **118**
-- **Passed:** **118**
-- **Failed:** **0**
-- **Execution Time:** ~7 seconds
-- **External API Calls:** 0 (Deterministic doubles used)
+For frontend unit tests, build, and lint checks:
+
+```powershell
+cd frontend
+node --test tests/lifecycleProvider.test.mts
+npm run build
+npm run lint
+```
+
+### Verified Offline Results (Phase 10):
+- **Backend Pytest Suite:** **173 passed**, **0 failed** (`0` live external requests transmitted).
+- **Frontend Unit Tests:** **6 passed**, **0 failed**.
+- **Production Build & Lint:** `tsc -b && vite build` passed; `oxlint` reported `0` errors.
+
+---
+
+## Backup, Restoration & Troubleshooting
+
+- **Create Verified Backup:** Copy `backend/bom_manager.db` to a timestamped `*_backup_*.db` file and verify `PRAGMA integrity_check` (`ok`) and `PRAGMA foreign_key_check` (`0` violations).
+- **Restore Safely:** Stop the FastAPI server, copy the verified backup over `backend/bom_manager.db` after backing up the current file, re-verify `PRAGMA integrity_check`, and restart Uvicorn.
+- **Port/CORS Issues:** Set `VITE_API_BASE` for non-default backend URLs and list explicit HTTPS origins in `CORS_ORIGINS`.
 
 ---
 
 ## Current Limitations & Provider Roadmap
 
-1. **Nexar API Quota:**
-   - Nexar account contains a limited query allocation. External lookups are protected by database-first caching and gatekeeping.
-2. **Secondary Providers (Z2Data, SiliconExpert):**
-   - The multi-provider architecture and fallback orchestration are fully implemented.
-   - Secondary providers are currently unconfigured in the registry pending receipt of official API documentation, credentials, and sandbox environments.
+1. **DigiKey Licensing & Retention Gate (`DIGIKEY_PERSISTENT_STORAGE_CONFIRMED=false`):**
+   - Full signed *DigiKey API User Agreement* terms inside the authenticated DigiKey Developer Portal must be reviewed/confirmed before enabling any persistent DigiKey caching or storage.
+2. **Live External API Verification Pending Approval:**
+   - All Phase 8B–10 checks used offline deterministic mocks/transports (`0` live DigiKey or Gemini packets). Controlled live verification and PCN subscription confirmation (`DIGIKEY_PCN_ENDPOINT_CONFIRMED=false`) require explicit authorization.
+3. **DigiKey API Quota:**
+   - Standard Product Information V4 tiers typically enforce 1,000 requests/day and 120 requests/minute, protected by identity gatekeeping, duplicate component pooling, and quota exhaustion halting.
+4. **Secondary Providers (Z2Data, SiliconExpert):**
+   - Multi-provider registry hooks remain stubbed/unconfigured pending vendor credentials and API documentation.
